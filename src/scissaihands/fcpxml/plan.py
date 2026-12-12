@@ -10,7 +10,7 @@
       "clip_index": 0,                  (省略可。素材の動画を使っているクリップの位置)
       "cuts":    [{"start": 10, "end": 18.5, "reason": "打球音"}],
       "slowmo":  [{"start": 12.3, "end": 13.1, "speed": 50, "reason": "打球"}],
-      "zoom":    [{"start": 12.0, "end": 14.0, "to": {"x": 0.7, "y": 0.4, "scale": 1.5}}],
+      "zoom":    [{"start": 15, "end": 17, "to": {"x": 0.7, "y": 0.4, "scale": 1.5}}],
       "telops":  [{"time": 12.5, "text": "ナイス！", "duration": 1.2, "template": 0}]
     }
 
@@ -21,6 +21,7 @@ reason はプランを人が読むための説明で、編集には使わない�
 from __future__ import annotations
 
 import math
+import re
 import xml.etree.ElementTree as ET  # noqa: S405
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -48,6 +49,7 @@ _TOP_KEYS = frozenset(
     {"schema_version", "title", "clip_index", "cuts", "slowmo", "zoom", "telops", "intro", "outro"}
 )
 MAX_SOURCE_LENGTH = 1024
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 MAX_LINES = 5
 
 
@@ -277,7 +279,12 @@ def _region(value: Any, where: str) -> zoom.Region:
             raise _fail(where, f"{key} は数値で指定してください。", "例: 0.5")
         if isinstance(raw, float) and not math.isfinite(raw):
             raise _fail(where, f"{key} が数値ではありません。", "有限の数値にしてください。")
-        return parse_user_time(str(raw))  # 10 進数として、厳密に分数にする
+        text = str(raw).strip()
+        if not _PLAIN_DECIMAL.fullmatch(text) and not isinstance(raw, float):
+            raise _fail(
+                where, f"{key} の書き方が不正です ({raw!r})。", "0.5 のような小数にします。"
+            )
+        return Fraction(text)  # 10 進数として、厳密に分数にする (時刻の書き方 12s などは使わない)
 
     region = zoom.Region(number("x", "0.5"), number("y", "0.5"), number("scale", "1"))
     try:

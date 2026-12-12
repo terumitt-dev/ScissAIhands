@@ -320,3 +320,113 @@ def test_zoom_defaults_and_description():
     )
     text = "\n".join(plans.describe(parsed))
     assert "ズーム" in text and "1.5 倍" in text and "打球" in text
+
+
+# --- レビュー指摘: 分割をまたぐテロップ / 使用例 / 数値の書き方 -------------------------------
+
+
+def _title_durations(root: ET.Element) -> list[Fraction]:
+    return [parse_time(t.get("duration")) for t in root.iter("title")]
+
+
+def test_telop_keeps_its_duration_across_a_zoom_split(projects_dir):
+    """ズームで分割されても、同じ場面の続きなので、テロップの長さは短くならない。"""
+    data = {
+        "zoom": [{"start": 10, "end": 14, "to": {"x": 0.7, "scale": 2}}],
+        "telops": [{"time": 9, "text": "a", "duration": 3, "template": 1}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [3]
+
+
+def test_telop_keeps_its_duration_across_a_slowmo_split(projects_dir):
+    data = {
+        "slowmo": [{"start": 10, "end": 11}],
+        "telops": [{"time": 9, "text": "a", "duration": 3, "template": 1}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [3]
+
+
+def test_intro_keeps_its_duration_when_a_zoom_starts_inside_it(projects_dir):
+    data = {
+        "zoom": [{"start": 1, "end": 4, "to": {"x": 0.7, "scale": 2}}],
+        "intro": {"text": "導入", "duration": 3},
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [3]
+
+
+def test_telop_is_still_cut_at_a_real_cut_between_different_scenes(projects_dir):
+    """粗編集の継ぎ目 (素材が飛ぶ所) では、別の場面に残さない。"""
+    data = {
+        "cuts": [{"start": 10, "end": 20}, {"start": 30, "end": 40}],
+        "telops": [{"time": 18, "text": "a", "duration": 5, "template": 1}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [2]
+
+
+def test_telop_is_cut_where_the_next_clip_is_not_the_continuation(projects_dir):
+    """同じ素材でも、続きではない (少し飛ぶ) クリップの手前では、切る。"""
+    data = {
+        "cuts": [{"start": 10, "end": 20}, {"start": 20.5, "end": 30}],
+        "telops": [{"time": 18, "text": "a", "duration": 5, "template": 1}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [2]
+
+
+def test_telop_runs_through_a_zoom_and_a_slowmo_together(projects_dir):
+    data = {
+        "slowmo": [{"start": 20, "end": 21}],
+        "zoom": [{"start": 10, "end": 12, "to": {"x": 0.7, "scale": 2}}],
+        "telops": [{"time": 9, "text": "a", "duration": 14, "template": 1}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data, template_sources=TEMPLATES)["output"])
+    assert _title_durations(root) == [14]  # 14 秒 (スローの 1 秒増を含む区間) の全体
+
+
+def test_zoom_ending_right_where_a_slowmo_starts_is_accepted(projects_dir):
+    data = {
+        "zoom": [{"start": 8, "end": 10, "to": {"x": 0.5, "scale": 2}}],
+        "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data)["output"])
+    assert sum(c.find("adjust-crop") is not None for c in _spine(root)) == 1
+
+
+def test_the_example_plan_in_the_readme_really_builds(projects_dir):
+    """README の使用例が、そのまま実行できる (例が古くなったり、矛盾したりしない)。"""
+    text = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    block = text.split("## 編集プラン", 1)[1].split("```json", 1)[1].split("```", 1)[0]
+    example = json.loads(block)
+    example["outro"]["source"] = "sample_outro.fcpxml"  # 例の過去の動画は、テスト用に差し替える
+    # 0 番はバンパー型 (文字の枠が 2 つ)、1 番は通常のタイトル。README の例の想定に合わせる
+    result = _build(
+        projects_dir,
+        {k: v for k, v in example.items() if k != "schema_version"},
+        template_sources=["sample_bumper.fcpxml", "sample_titles.fcpxml"],
+    )
+    assert result["applied"] == {
+        "cuts": 1,
+        "slowmo": 1,
+        "zoom": 1,
+        "telops": 1,
+        "intro": 1,
+        "outro": 1,
+    }
+
+
+@pytest.mark.parametrize("value", ["12s", "1/2", "1e1", "0x1", "１", " ", "1,5", "abc", "1:30"])
+def test_zoom_numbers_must_be_plain_decimals(value):
+    with pytest.raises(FcpAssistError):
+        plans.parse_plan({**BASE, "zoom": [{"start": 1, "end": 2, "to": {"x": value, "scale": 2}}]})
+
+
+def test_zoom_numbers_accept_ints_floats_and_decimal_strings():
+    for x in (0, 1, 0.25, "0.25", "0", 1e-05):
+        parsed = plans.parse_plan(
+            {**BASE, "zoom": [{"start": 1, "end": 2, "to": {"x": x, "scale": 2}}]}
+        )
+        assert 0 <= parsed.zoom[0].to.x <= 1

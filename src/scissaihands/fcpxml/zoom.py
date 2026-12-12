@@ -120,12 +120,13 @@ def _crop_element(start: tuple[Fraction, ...], end: tuple[Fraction, ...]) -> ET.
 
 
 def _insert_crop(piece: ET.Element, crop: ET.Element) -> None:
+    """adjust-crop を、DTD で決まった位置 (note・conform-rate・timeMap などの次) に入れる。"""
     index = 0
     for i, child in enumerate(piece):
         if child.tag in _BEFORE_CROP_TAGS:
             index = i + 1
-    if len(piece) > 0:
-        crop.tail = piece[index - 1].tail if index > 0 else piece[0].tail
+    if len(piece) > 0:  # 見た目の整形 (意味は変わらない): 隣の要素と同じ空白にする
+        crop.tail = piece[min(index, len(piece) - 1)].tail
     piece.insert(index, crop)
 
 
