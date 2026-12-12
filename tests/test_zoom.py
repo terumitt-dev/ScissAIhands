@@ -1,0 +1,322 @@
+"""ズーム・パン (クリップを分割して、範囲だけに切り抜きの動きを付ける)。"""
+
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET  # noqa: S405
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from scissaihands import service
+from scissaihands.errors import FcpAssistError
+from scissaihands.fcpxml import plan as plans
+from scissaihands.fcpxml import zoom
+from scissaihands.fcpxml.timecode import parse_time
+
+RAW = "sample_raw.fcpxml"  # 60 秒のクリップ (1920x1080、30fps)
+TEMPLATES = ["sample_titles.fcpxml"]
+BASE = {"schema_version": 1}
+
+
+def _root(path: Path) -> ET.Element:
+    return ET.parse(path).getroot()  # noqa: S314 (テストの自作ファイル)
+
+
+def _build(projects_dir, data, **kw):
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, **data}), encoding="utf-8")
+    return service.build_from_plan_file(RAW, "p.json", **kw)
+
+
+def _spine(root):
+    return [c for c in root.find(".//spine") if c.tag != "transition"]
+
+
+def _rects(clip: ET.Element) -> list[tuple[float, float, float, float]]:
+    crop = clip.find("adjust-crop")
+    return [
+        tuple(float(r.get(k)) for k in ("left", "top", "right", "bottom"))
+        for r in crop.findall("pan-rect")
+    ]
+
+
+ZOOM = {"start": 10, "end": 14, "to": {"x": 0.75, "y": 0.5, "scale": 2}}
+
+
+# --- 切り抜きの計算 -----------------------------------------------------------------------
+
+
+def test_full_frame_is_no_crop():
+    assert zoom.crop_insets(zoom.FULL, Fraction(1920), Fraction(1080)) == (0, 0, 0, 0)
+
+
+def test_center_zoom_crops_evenly_and_keeps_the_aspect_ratio():
+    left, top, right, bottom = zoom.crop_insets(
+        zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(2)), Fraction(1920), Fraction(1080)
+    )
+    assert (left, top, right, bottom) == (480, 270, 480, 270)
+    visible_w, visible_h = 1920 - left - right, 1080 - top - bottom
+    assert Fraction(visible_w, visible_h) == Fraction(1920, 1080)
+
+
+def test_zoom_toward_a_corner_stays_inside_the_frame():
+    """(1, 1) へ寄っても、枠が画面の外にはみ出さない。"""
+    left, top, right, bottom = zoom.crop_insets(
+        zoom.Region(Fraction(1), Fraction(1), Fraction(2)), Fraction(1920), Fraction(1080)
+    )
+    assert (left, top, right, bottom) == (960, 540, 0, 0)
+    assert min(left, top, right, bottom) >= 0
+
+
+@pytest.mark.parametrize("x", [0, 0.1, 0.5, 0.9, 1])
+@pytest.mark.parametrize("scale", [1, 1.3, 2, 3.7, 4])
+def test_insets_never_go_negative_and_always_keep_the_ratio(x, scale):
+    region = zoom.Region(Fraction(str(x)), Fraction(str(x)), Fraction(str(scale)))
+    left, top, right, bottom = zoom.crop_insets(region, Fraction(1920), Fraction(1080))
+    assert min(left, top, right, bottom) >= 0
+    assert (1920 - left - right) * 1080 == (1080 - top - bottom) * 1920
+
+
+@pytest.mark.parametrize(
+    "region",
+    [
+        zoom.Region(Fraction(2), Fraction(1, 2), Fraction(2)),
+        zoom.Region(Fraction(1, 2), Fraction(-1, 2), Fraction(2)),
+        zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(1, 2)),
+        zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(5)),
+    ],
+)
+def test_out_of_range_regions_are_refused(region):
+    with pytest.raises(FcpAssistError):
+        zoom.validate_region(region, "テスト")
+
+
+# --- 適用 ---------------------------------------------------------------------------------
+
+
+def test_zoom_splits_the_clip_and_adds_a_pan_only_to_the_range(projects_dir):
+    root = _root(projects_dir / _build(projects_dir, {"zoom": [ZOOM]})["output"])
+    before, middle, after = _spine(root)
+    assert [parse_time(c.get("offset")) for c in (before, middle, after)] == [0, 10, 14]
+    assert [parse_time(c.get("duration")) for c in (before, middle, after)] == [10, 4, 46]
+    assert before.find("adjust-crop") is None and after.find("adjust-crop") is None
+    crop = middle.find("adjust-crop")
+    assert crop.get("mode") == "pan"
+    assert _rects(middle) == [(0, 0, 0, 0), (960.0, 270.0, 0.0, 270.0)]  # 全体 → 右寄りの 2 倍
+    # 総時間は変わらず、素材の位置は途切れない (映像も音もずれない)
+    assert parse_time(root.find(".//sequence").get("duration")) == 60
+    assert [parse_time(c.get("start")) for c in (before, middle, after)] == [0, 10, 14]
+
+
+def test_zoom_at_the_start_or_end_of_the_clip_makes_two_pieces(projects_dir):
+    root = _root(
+        projects_dir / _build(projects_dir, {"zoom": [{**ZOOM, "start": 0, "end": 3}]})["output"]
+    )
+    assert len(_spine(root)) == 2 and _spine(root)[0].find("adjust-crop") is not None
+    root = _root(
+        projects_dir / _build(projects_dir, {"zoom": [{**ZOOM, "start": 57, "end": 60}]})["output"]
+    )
+    assert len(_spine(root)) == 2 and _spine(root)[1].find("adjust-crop") is not None
+
+
+def test_from_and_to_regions_are_both_used(projects_dir):
+    zoom_item = {
+        "start": 10,
+        "end": 14,
+        "from": {"x": 0.25, "y": 0.5, "scale": 2},
+        "to": {"x": 0.75, "y": 0.5, "scale": 2},
+    }
+    root = _root(projects_dir / _build(projects_dir, {"zoom": [zoom_item]})["output"])
+    assert _rects(_spine(root)[1]) == [(0.0, 270.0, 960.0, 270.0), (960.0, 270.0, 0.0, 270.0)]
+
+
+def test_several_zooms_each_get_their_own_piece(projects_dir):
+    data = {"zoom": [ZOOM, {"start": 30, "end": 33, "to": {"x": 0.3, "y": 0.4, "scale": 1.5}}]}
+    root = _root(projects_dir / _build(projects_dir, data)["output"])
+    clips = _spine(root)
+    assert len(clips) == 5
+    assert [c.find("adjust-crop") is not None for c in clips] == [False, True, False, True, False]
+
+
+def _edited_raw(projects_dir: Path, name: str, edit) -> str:
+    """sample_raw の、spine のクリップを edit(clip) で書き換えたコピー。"""
+    tree = ET.parse(projects_dir / RAW)  # noqa: S314 (テストの自作ファイル)
+    edit(tree.getroot().find(".//spine/asset-clip"))
+    tree.write(projects_dir / name, encoding="utf-8", xml_declaration=True)
+    return name
+
+
+def test_markers_are_distributed_to_the_right_pieces(projects_dir):
+    def add_markers(clip):
+        for start, value in (("5s", "前"), ("12s", "中"), ("30s", "後")):
+            ET.SubElement(clip, "marker", {"start": start, "duration": "100/3000s", "value": value})
+
+    source = _edited_raw(projects_dir, "marked.fcpxml", add_markers)
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, "zoom": [ZOOM]}))
+    out = service.build_from_plan_file(source, "p.json")["output"]
+    before, middle, after = _spine(_root(projects_dir / out))
+    values = [[m.get("value") for m in c.findall("marker")] for c in (before, middle, after)]
+    assert values == [["前"], ["中"], ["後"]]
+    tags = [c.tag for c in middle]  # 並び順 (DTD): adjust-crop は、マーカーより前
+    assert tags.index("adjust-crop") < tags.index("marker")
+
+
+def test_crop_is_placed_after_note_and_conform_rate_as_the_dtd_requires(
+    projects_dir, dtd_validator
+):
+    def add_children(clip):
+        note = ET.Element("note")
+        note.text = "メモ"
+        conform = ET.Element("conform-rate", {"scaleEnabled": "0"})
+        clip.insert(0, conform)
+        clip.insert(0, note)
+
+    source = _edited_raw(projects_dir, "noted.fcpxml", add_children)
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, "zoom": [ZOOM]}))
+    out = projects_dir / service.build_from_plan_file(source, "p.json")["output"]
+    middle = _spine(_root(out))[1]
+    assert [c.tag for c in middle][:3] == ["note", "conform-rate", "adjust-crop"]
+    dtd_validator(out, "1.15")
+
+
+def test_result_is_valid_fcpxml(projects_dir, dtd_validator):
+    out = projects_dir / _build(projects_dir, {"zoom": [ZOOM]})["output"]
+    dtd_validator(out, "1.15")
+
+
+def test_original_file_is_untouched(projects_dir):
+    before = (projects_dir / RAW).read_bytes()
+    _build(projects_dir, {"zoom": [ZOOM]})
+    assert (projects_dir / RAW).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("zoom_items", "word"),
+    [
+        ([ZOOM, {**ZOOM, "start": 12, "end": 16}], "重なって"),
+        ([{**ZOOM, "start": 58, "end": 62}], "範囲外|超え|外"),
+        ([{**ZOOM, "start": 70, "end": 72}], "範囲外|外"),
+    ],
+)
+def test_bad_ranges_are_refused_without_writing(projects_dir, zoom_items, word):
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, "zoom": zoom_items}))
+    before = sorted(p.name for p in projects_dir.iterdir())
+    with pytest.raises(FcpAssistError, match=word):
+        service.build_from_plan_file(RAW, "p.json")
+    assert sorted(p.name for p in projects_dir.iterdir()) == before
+
+
+def test_clip_that_already_has_a_crop_is_refused(projects_dir):
+    def add_crop(clip):
+        crop = ET.SubElement(clip, "adjust-crop", {"mode": "pan"})
+        ET.SubElement(crop, "pan-rect", {"left": "0", "top": "0", "right": "0", "bottom": "0"})
+        ET.SubElement(crop, "pan-rect", {"left": "10", "top": "0", "right": "0", "bottom": "0"})
+
+    source = _edited_raw(projects_dir, "cropped.fcpxml", add_crop)
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, "zoom": [ZOOM]}))
+    with pytest.raises(FcpAssistError, match="すでに切り抜き"):
+        service.build_from_plan_file(source, "p.json")
+
+
+# --- プランの中で (換算・順序) -------------------------------------------------------------------
+
+
+def test_zoom_after_cuts_lands_on_the_planned_source_seconds(projects_dir):
+    data = {
+        "cuts": [{"start": 10, "end": 20}, {"start": 30, "end": 40}],
+        "zoom": [{"start": 32, "end": 35, "to": {"x": 0.5, "y": 0.5, "scale": 2}}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data)["output"])
+    zoomed = next(c for c in _spine(root) if c.find("adjust-crop") is not None)
+    assert parse_time(zoomed.get("offset")) == 12  # できあがりの 12 秒 (元の動画の 32 秒)
+    assert parse_time(zoomed.get("start")) == 32  # 素材の 32 秒から
+    assert parse_time(zoomed.get("duration")) == 3
+
+
+def test_zoom_after_slowmo_is_shifted_by_the_added_time(projects_dir):
+    data = {
+        "slowmo": [{"start": 5, "end": 6, "speed": 50}],
+        "zoom": [{"start": 20, "end": 22, "to": {"x": 0.5, "y": 0.5, "scale": 2}}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data)["output"])
+    zoomed = next(c for c in _spine(root) if c.find("adjust-crop") is not None)
+    assert parse_time(zoomed.get("offset")) == 21  # スローで 1 秒延びた分、後ろへ
+    assert parse_time(zoomed.get("start")) == 20  # 素材は、元の 20 秒のまま
+
+
+def test_zoom_overlapping_a_slowmo_range_is_refused(projects_dir):
+    data = {
+        "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+        "zoom": [{"start": 11, "end": 14, "to": {"x": 0.5, "y": 0.5, "scale": 2}}],
+    }
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, **data}))
+    with pytest.raises(FcpAssistError, match="スローの範囲と重なって"):
+        service.build_from_plan_file(RAW, "p.json")
+
+
+def test_zoom_just_after_a_slowmo_range_is_accepted(projects_dir):
+    data = {
+        "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+        "zoom": [{"start": 12, "end": 14, "to": {"x": 0.5, "y": 0.5, "scale": 2}}],
+    }
+    root = _root(projects_dir / _build(projects_dir, data)["output"])
+    zoomed = next(c for c in _spine(root) if c.find("adjust-crop") is not None)
+    assert parse_time(zoomed.get("start")) == 12  # スローの直後 (素材の 12 秒から)
+
+
+def test_everything_together_stays_valid(projects_dir, dtd_validator):
+    data = {
+        "cuts": [{"start": 10, "end": 30}],
+        "slowmo": [{"start": 12, "end": 13}],
+        "zoom": [{"start": 20, "end": 23, "to": {"x": 0.8, "y": 0.4, "scale": 1.5}}],
+        "telops": [{"time": 25, "text": "ナイス", "duration": 1}],
+        "intro": {"text": "導入", "duration": 2},
+        "outro": {"source": "sample_outro.fcpxml"},
+    }
+    result = _build(projects_dir, data, template_sources=TEMPLATES)
+    assert result["applied"]["zoom"] == 1
+    dtd_validator(projects_dir / result["output"], "1.15")
+
+
+# --- プランの検査と説明 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"start": 1, "end": 2},
+        {"start": 1, "to": {"scale": 2}},
+        {"start": 5, "end": 5, "to": {"scale": 2}},
+        {"start": 1, "end": 2, "to": []},
+        {"start": 1, "end": 2, "to": {"scale": 0.5}},
+        {"start": 1, "end": 2, "to": {"scale": 9}},
+        {"start": 1, "end": 2, "to": {"x": 1.5, "scale": 2}},
+        {"start": 1, "end": 2, "to": {"x": -0.1, "scale": 2}},
+        {"start": 1, "end": 2, "to": {"x": True, "scale": 2}},
+        {"start": 1, "end": 2, "to": {"x": float("nan"), "scale": 2}},
+        {"start": 1, "end": 2, "to": {"scale": "1e1"}},
+        {"start": 1, "end": 2, "to": {"scale": 2, "extra": 1}},
+        {"start": 1, "end": 2, "to": {"scale": 2}, "from": {"scale": 0.1}},
+        {"start": 1, "end": 2, "to": {"scale": 2}, "extra": 1},
+    ],
+)
+def test_invalid_zoom_entries_are_refused(value):
+    with pytest.raises(FcpAssistError):
+        plans.parse_plan({**BASE, "zoom": [value]})
+
+
+def test_zoom_defaults_and_description():
+    parsed = plans.parse_plan(
+        {
+            **BASE,
+            "zoom": [{"start": 12, "end": 14, "to": {"x": 0.7, "scale": 1.5}, "reason": "打球"}],
+        }
+    )
+    z = parsed.zoom[0]
+    assert (
+        z.to == zoom.Region(Fraction(7, 10), Fraction(1, 2), Fraction(3, 2))
+        and z.start_from == zoom.FULL
+    )
+    text = "\n".join(plans.describe(parsed))
+    assert "ズーム" in text and "1.5 倍" in text and "打球" in text

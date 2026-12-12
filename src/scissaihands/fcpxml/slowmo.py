@@ -237,18 +237,18 @@ def _apply_one(
     absolute = seq.tc_start + plan["t0"]
 
     children = list(spine)
-    clip = _find_clip(root, children, absolute)
+    clip = find_clip(root, children, absolute)
     if clip is None:
         raise FcpAssistError(
             f"{number} 件目: 時刻 {format_time(plan['t0'])} はタイムラインの範囲外です。",
             hint=f"範囲は 0 〜 {format_time(seq.duration)} です (fcp_read_timeline で確認)。",
         )
-    _check_supported(clip, number)
+    check_splittable(clip, number)
 
     offset = parse_time(clip.get("offset", "0s"))
     source_start = parse_time(clip.get("start", "0s"))
     duration = item_duration(root, clip)
-    asset_duration = _asset_duration(root, clip, number)
+    asset_duration = source_asset_duration(root, clip, number)
 
     # 範囲を、スローの速度 p/q に合わせて整数フレームに調整する
     #   素材側: p の倍数フレーム (M)、タイムライン側: q の倍数フレーム (N = M / speed)
@@ -303,20 +303,24 @@ def _apply_one(
     delta = slow_duration - source_frames * fd
 
     has_before = a > source_start
-    before = _piece(clip, markers, lambda s: source_start <= s < a, keep_without_start=has_before)
-    slow = _piece(clip, [], lambda s: False)
-    after = _piece(clip, markers, lambda s: b <= s < clip_end, keep_without_start=not has_before)
+    before = split_piece(
+        clip, markers, lambda s: source_start <= s < a, keep_without_start=has_before
+    )
+    slow = split_piece(clip, [], lambda s: False)
+    after = split_piece(
+        clip, markers, lambda s: b <= s < clip_end, keep_without_start=not has_before
+    )
 
     pieces: list[ET.Element] = []
     if a > source_start:
-        _set(before, offset, source_start, a - source_start, grid)
+        set_times(before, offset, source_start, a - source_start, grid)
         pieces.append(before)
     slow_offset = offset + (a - source_start)
-    _set(slow, slow_offset, a / speed, slow_duration, grid)
+    set_times(slow, slow_offset, a / speed, slow_duration, grid)
     _insert_time_map(slow, asset_duration, speed, frame_sampling, grid)
     pieces.append(slow)
     if b < clip_end:
-        _set(after, slow_offset + slow_duration, b, clip_end - b, grid)
+        set_times(after, slow_offset + slow_duration, b, clip_end - b, grid)
         pieces.append(after)
 
     index = children.index(clip)
@@ -349,7 +353,7 @@ def _apply_one(
     return slow, delta, info
 
 
-def _find_clip(
+def find_clip(
     root: ET.Element, children: list[ET.Element], absolute: Fraction
 ) -> ET.Element | None:
     for item in children:
@@ -364,11 +368,11 @@ def _find_clip(
     return None
 
 
-def _check_supported(clip: ET.Element, number: int) -> None:
+def check_splittable(clip: ET.Element, number: int, what: str = "スロー") -> None:
     name = clip.get("name", "")
     if clip.tag != "asset-clip":
         raise FcpAssistError(
-            f"{number} 件目: 「{clip.tag}」にはスローを付けられません (未対応)。",
+            f"{number} 件目: 「{clip.tag}」には{what}を付けられません (未対応)。",
             hint="動画のクリップ (asset-clip) の上の範囲を指定してください。",
         )
     if has_time_remap(clip):
@@ -397,7 +401,7 @@ def _check_supported(clip: ET.Element, number: int) -> None:
             )
 
 
-def _asset_duration(root: ET.Element, clip: ET.Element, number: int) -> Fraction:
+def source_asset_duration(root: ET.Element, clip: ET.Element, number: int) -> Fraction:
     ref = clip.get("ref")
     resources = root.find("resources")
     asset = None
@@ -415,7 +419,7 @@ def _asset_duration(root: ET.Element, clip: ET.Element, number: int) -> Fraction
     return parse_time(asset.get("duration", "0s"))
 
 
-def _piece(
+def split_piece(
     clip: ET.Element,
     markers: list[ET.Element],
     keep: Callable[[Fraction], bool],
@@ -440,7 +444,7 @@ def _piece(
     return piece
 
 
-def _set(
+def set_times(
     piece: ET.Element, offset: Fraction, start: Fraction, duration: Fraction, grid: int
 ) -> None:
     piece.set("offset", format_time_on_grid(offset, grid))
