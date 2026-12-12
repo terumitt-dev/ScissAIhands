@@ -430,3 +430,91 @@ def test_zoom_numbers_accept_ints_floats_and_decimal_strings():
             {**BASE, "zoom": [{"start": 1, "end": 2, "to": {"x": x, "scale": 2}}]}
         )
         assert 0 <= parsed.zoom[0].to.x <= 1
+
+
+# --- レビュー指摘: フレームに丸めてから、スローとの重なりを判定する -----------------------------
+
+RAW_2997 = "sample_raw_2997.fcpxml"  # 29.97fps (1 フレーム = 1001/30000 秒)
+
+
+def _crop_and_slow(root):
+    clips = _spine(root)
+    crop = next(c for c in clips if c.find("adjust-crop") is not None)
+    slow = next(c for c in clips if c.find("timeMap") is not None)
+    return crop, slow
+
+
+def _end(clip):
+    return parse_time(clip.get("offset")) + parse_time(clip.get("duration"))
+
+
+def test_zoom_touching_a_slowmo_range_is_accepted_even_if_the_edges_are_off_the_frame_grid(
+    projects_dir,
+):
+    """30fps: ズーム 8〜10.01 秒、スロー 10.01〜12 秒。どちらも、実際は 10 秒の境目に丸まる。"""
+    data = {
+        "zoom": [{"start": 8, "end": 10.01, "to": {"x": 0.7, "scale": 2}}],
+        "slowmo": [{"start": 10.01, "end": 12, "speed": 50}],
+    }
+    crop, slow = _crop_and_slow(_root(projects_dir / _build(projects_dir, data)["output"]))
+    assert _end(crop) == parse_time(slow.get("offset"))  # ぴったり接する (重ならず、隙間もない)
+
+
+def test_integer_second_specs_at_29_97_fps_are_accepted(projects_dir):
+    """29.97fps: スロー 10〜12 秒、ズーム 12〜14 秒。丸めで 1 フレーム食い込むので詰める。"""
+    (projects_dir / "p.json").write_text(
+        json.dumps(
+            {
+                **BASE,
+                "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+                "zoom": [{"start": 12, "end": 14, "to": {"x": 0.7, "scale": 2}}],
+            }
+        )
+    )
+    out = service.build_from_plan_file(RAW_2997, "p.json")["output"]
+    crop, slow = _crop_and_slow(_root(projects_dir / out))
+    assert parse_time(crop.get("offset")) == _end(slow)  # スローの終わりから始まる
+    fd = Fraction(1001, 30000)
+    assert parse_time(crop.get("duration")) % fd == 0 and parse_time(crop.get("duration")) >= fd
+
+
+def test_zoom_before_a_slowmo_at_29_97_fps_is_also_accepted(projects_dir):
+    (projects_dir / "p.json").write_text(
+        json.dumps(
+            {
+                **BASE,
+                "zoom": [{"start": 8, "end": 10, "to": {"x": 0.7, "scale": 2}}],
+                "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+            }
+        )
+    )
+    out = service.build_from_plan_file(RAW_2997, "p.json")["output"]
+    crop, slow = _crop_and_slow(_root(projects_dir / out))
+    assert _end(crop) <= parse_time(slow.get("offset"))
+
+
+def test_overlapping_by_more_than_a_frame_is_still_refused(projects_dir):
+    for data in (
+        {
+            "slowmo": [{"start": 10, "end": 12}],
+            "zoom": [{"start": 11, "end": 14, "to": {"scale": 2}}],
+        },
+        {
+            "zoom": [{"start": 8, "end": 10.2, "to": {"scale": 2}}],
+            "slowmo": [{"start": 10, "end": 12}],
+        },
+    ):
+        (projects_dir / "p.json").write_text(json.dumps({**BASE, **data}))
+        with pytest.raises(FcpAssistError, match="重なって"):
+            service.build_from_plan_file(RAW, "p.json")
+
+
+def test_a_zoom_that_would_shrink_to_nothing_is_refused(projects_dir):
+    """スローの終わりより内側の、ごく短いズームは、詰めると無くなるので、断る。"""
+    data = {
+        "slowmo": [{"start": 10, "end": 12, "speed": 50}],
+        "zoom": [{"start": 11.99, "end": 12.01, "to": {"scale": 2}}],
+    }
+    (projects_dir / "p.json").write_text(json.dumps({**BASE, **data}))
+    with pytest.raises(FcpAssistError, match="重なって"):
+        service.build_from_plan_file(RAW, "p.json")

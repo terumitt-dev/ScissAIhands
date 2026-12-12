@@ -130,6 +130,12 @@ def _insert_crop(piece: ET.Element, crop: ET.Element) -> None:
     piece.insert(index, crop)
 
 
+def snap_range(start: Fraction, end: Fraction, fd: Fraction) -> tuple[Fraction, Fraction]:
+    """範囲を、フレーム境界の (開始, 長さ) にする。apply_zoom が実際に使う規則と同じ。"""
+    t0 = snap_to_frame(start, fd)
+    return t0, max(1, round((end - t0) / fd)) * fd
+
+
 def plan_ranges(
     root: ET.Element, seq: SequenceInfo, specs: list[ZoomSpec]
 ) -> list[tuple[Fraction, Fraction, ZoomSpec]]:
@@ -146,9 +152,8 @@ def plan_ranges(
             )
         if spec.start < 0:
             raise FcpAssistError(f"{number} 件目: 開始がクリップの前 (負の時刻) です。")
-        t0 = snap_to_frame(spec.start, fd)
-        frames = max(1, round((spec.end - t0) / fd))
-        planned.append((t0, frames * fd, spec))
+        t0, span = snap_range(spec.start, spec.end, fd)
+        planned.append((t0, span, spec))
     planned.sort(key=lambda p: p[0])
     for earlier, later in zip(planned, planned[1:], strict=False):
         if later[0] < earlier[0] + earlier[1]:

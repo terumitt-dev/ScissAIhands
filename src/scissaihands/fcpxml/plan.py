@@ -572,13 +572,26 @@ def apply_plan(
         zoom_specs: list[zoom.ZoomSpec] = []
         for n, z in enumerate(plan.zoom, start=1):
             a, b = to_cut_range(z.start, z.end, f"ズーム {n} 件目")
+            # 実際に適用されるのと同じ、フレーム境界の範囲にしてから、スローとの重なりを見る
+            first, span = zoom.snap_range(a, b, fd)
+            last = first + span
             for start, source_len, _speed in slow_after:
-                if a < start + source_len and start < b:
+                end = start + source_len
+                if not (first < end and start < last):
+                    continue
+                # 丸めで 1 フレームだけ食い込む (接しているだけの指定) ときは、ズームを詰める
+                if start <= first and end - first <= fd and end < last:
+                    first = end
+                elif last - start <= fd and start > first:
+                    last = start
+                else:
                     raise FcpAssistError(
                         f"ズーム {n} 件目が、スローの範囲と重なっています。",
                         hint="スローと重ならない範囲にしてください (重なりは未対応)。",
                     )
-            zoom_specs.append(zoom.ZoomSpec(slow_shifted(a), slow_shifted(b), z.to, z.start_from))
+            zoom_specs.append(
+                zoom.ZoomSpec(slow_shifted(first), slow_shifted(last), z.to, z.start_from)
+            )
         summary["zoom"] = zoom.apply_zoom(root, zoom_specs, result_name)
 
     # 3. テロップ (スローで延びたあとの時刻で付ける)
