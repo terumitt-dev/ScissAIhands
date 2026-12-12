@@ -459,8 +459,12 @@ def save_plan(
                 "編集プラン (JSON)。時刻はすべて動画ファイルの先頭からの秒 (理解メモと同じ)。"
                 '{"schema_version": 1, "title": "名前", "cuts": [{"start": 10, "end": 18.5, '
                 '"reason": "打球音"}], "slowmo": [{"start": 12.3, "end": 13.1, "speed": 50}], '
-                '"telops": [{"time": 12.5, "text": "ナイス！", "duration": 1.2}]}。'
+                '"telops": [{"time": 12.5, "text": "ナイス！", "duration": 1.2}], '
+                '"intro": {"template": 0, "text": "試合名", "lines": ["日付と場所"], '
+                '"duration": 3}, "outro": {"source": "過去の動画.fcpxmld"}}。'
                 "cuts を省くと全体を残す。slowmo と telops は、残す範囲の中に置く。"
+                "intro の time と duration はできあがりの秒 (既定は先頭)。lines は、文字の枠が"
+                "複数あるテンプレートの 2 つ目以降 (足りない枠は空になる)。"
             )
         ),
     ],
