@@ -249,6 +249,7 @@ def test_dry_run_checks_but_writes_nothing(projects_dir):
         "cuts": 2,
         "slowmo": 1,
         "telops": 3,
+        "intro": 0,
         "outro": 0,
     }
     assert not list(projects_dir.glob("*.draft*.fcpxml"))

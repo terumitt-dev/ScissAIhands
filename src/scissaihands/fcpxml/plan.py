@@ -43,9 +43,10 @@ MAX_TELOPS = 400
 MAX_REASON_LENGTH = 200
 MAX_TITLE_LENGTH = 120
 _TOP_KEYS = frozenset(
-    {"schema_version", "title", "clip_index", "cuts", "slowmo", "telops", "outro"}
+    {"schema_version", "title", "clip_index", "cuts", "slowmo", "telops", "intro", "outro"}
 )
 MAX_SOURCE_LENGTH = 1024
+MAX_LINES = 5
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,19 @@ class Telop:
     duration: Fraction | None = None
     template: int = 0
     reason: str = ""
+    lines: tuple[str, ...] = ()  # 2 つ目以降の文字の枠
+
+
+@dataclass(frozen=True)
+class Intro:
+    """導入 (動画の最初のタイトル)。time は、できあがりの先頭からの秒 (既定は先頭)。"""
+
+    text: str
+    template: int = 0
+    lines: tuple[str, ...] = ()  # 2 つ目以降の文字の枠 (例: 試合名、日付と場所)
+    duration: Fraction | None = None
+    time: Fraction = Fraction(0)
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +102,7 @@ class Plan:
     cuts: list[Cut] = field(default_factory=list)
     slowmo: list[Slow] = field(default_factory=list)
     telops: list[Telop] = field(default_factory=list)
+    intro: Intro | None = None
     outro: Outro | None = None
 
 
@@ -181,7 +196,9 @@ def parse_plan(data: Any) -> Plan:
     parsed_telops: list[Telop] = []
     for n, item in enumerate(_items(data, "telops", MAX_TELOPS), start=1):
         where = f" telops {n} 件目"
-        _no_unknown(item, frozenset({"time", "text", "duration", "template", "reason"}), where)
+        _no_unknown(
+            item, frozenset({"time", "text", "duration", "template", "reason", "lines"}), where
+        )
         if "time" not in item or "text" not in item:
             raise _fail(
                 where, "time と text が必要です。", '{"time": 12.5, "text": "..."} の形です。'
@@ -196,11 +213,58 @@ def parse_plan(data: Any) -> Plan:
         if isinstance(template, bool) or not isinstance(template, int) or template < 0:
             raise _fail(where, "template が不正です。", "0 以上の整数にしてください。")
         parsed_telops.append(
-            Telop(_seconds(item["time"], where), text, duration, template, _reason(item, where))
+            Telop(
+                _seconds(item["time"], where),
+                text,
+                duration,
+                template,
+                _reason(item, where),
+                _lines(item, where),
+            )
         )
     return Plan(
-        title, clip_index, parsed_cuts, parsed_slow, parsed_telops, _parse_outro(data.get("outro"))
+        title,
+        clip_index,
+        parsed_cuts,
+        parsed_slow,
+        parsed_telops,
+        _parse_intro(data.get("intro")),
+        _parse_outro(data.get("outro")),
     )
+
+
+def _lines(item: dict[str, Any], where: str) -> tuple[str, ...]:
+    """2 つ目以降の文字の枠。文字列の配列 (空の文字も可)。"""
+    value = item.get("lines", [])
+    if not isinstance(value, list) or len(value) > MAX_LINES:
+        raise _fail(
+            where, "lines が不正です。", f"文字列の配列にしてください (最大 {MAX_LINES} つ)。"
+        )
+    return tuple(titles.validate_line(line, 0) for line in value)
+
+
+def _parse_intro(value: Any) -> Intro | None:
+    if value is None:
+        return None
+    where = " intro"
+    if not isinstance(value, dict):
+        raise _fail(where, "形式が不正です。", '{"text": "試合名"} の形にしてください。')
+    _no_unknown(
+        value, frozenset({"text", "template", "lines", "duration", "time", "reason"}), where
+    )
+    if "text" not in value:
+        raise _fail(where, "text が必要です。", '{"text": "試合名"} の形です。')
+    text = titles.validate_text(value["text"], 1)
+    template = value.get("template", 0)
+    if isinstance(template, bool) or not isinstance(template, int) or template < 0:
+        raise _fail(where, "template が不正です。", "0 以上の整数にしてください。")
+    duration = None
+    if value.get("duration") is not None:
+        duration = _seconds(value["duration"], where)
+        if duration <= 0:
+            raise _fail(where, "duration が 0 以下です。", "0 より大きくしてください。")
+    at = _seconds(value["time"], where) if value.get("time") is not None else Fraction(0)
+    return Intro(text, template, _lines(value, where), duration, at, _reason(value, where))
 
 
 def _parse_outro(value: Any) -> Outro | None:
@@ -248,7 +312,13 @@ def describe(plan: Plan) -> list[str]:
         ]
     if plan.telops:
         lines.append(f"テロップ: {len(plan.telops)} 件")
-        lines += [f"  {_mmss(t.time)}  「{t.text}」" for t in plan.telops]
+        lines += [f"  {_mmss(t.time)}  「{' / '.join([t.text, *t.lines])}」" for t in plan.telops]
+    if plan.intro:
+        shown = " / ".join([plan.intro.text, *plan.intro.lines])
+        lines.append(
+            f"導入: 「{shown}」を、{_mmss(plan.intro.time)} から"
+            + (f"  ({plan.intro.reason})" if plan.intro.reason else "")
+        )
     if plan.outro:
         which = (
             "末尾の自動判定"
@@ -433,6 +503,7 @@ def apply_plan(
                 text=t.text,
                 template=t.template,
                 duration=t.duration,
+                lines=t.lines,
             )
             for n, t in enumerate(plan.telops, start=1)
         ]
@@ -441,6 +512,15 @@ def apply_plan(
             chunk = requests[i : i + titles.MAX_TITLES_PER_CALL]
             placed += titles.add_titles(root, chunk, templates, result_name)
         summary["telops"] = placed
+    if plan.intro is not None:  # 導入は、できあがりの時刻 (換算なし) で付ける
+        request = titles.TitleRequest(
+            time=plan.intro.time,
+            text=plan.intro.text,
+            template=plan.intro.template,
+            duration=plan.intro.duration,
+            lines=plan.intro.lines,
+        )
+        summary["intro"] = titles.add_titles(root, [request], templates, result_name)[0]
     if plan.outro is not None:
         if outro_tail is None:
             raise FcpAssistError(

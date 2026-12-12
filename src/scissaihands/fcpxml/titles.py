@@ -223,6 +223,7 @@ class TitleRequest:
     text: str
     template: int = 0
     duration: Fraction | None = None  # 省略するとテンプレートの長さ
+    lines: tuple[str, ...] = ()  # 2 つ目以降の文字の枠 (例: 試合名)。足りない枠は、空にする
 
 
 def version_tuple(text: str) -> tuple[int, ...]:
@@ -244,6 +245,20 @@ def validate_text(text: Any, number: int) -> str:
         )
     if _INVALID_XML_CHARS.search(text):
         raise FcpAssistError(f"{number} 件目: テロップの文字に使えない制御文字が含まれています。")
+    return text
+
+
+def validate_line(text: Any, number: int) -> str:
+    """2 行目以降の文字。空でもよい (その枠を空にする)。長さと制御文字は、本文と同じ。"""
+    if not isinstance(text, str):
+        raise FcpAssistError(f"{number} 件目: 2 行目以降の文字が文字列ではありません。")
+    if len(text) > MAX_TEXT_LENGTH:
+        raise FcpAssistError(
+            f"{number} 件目: 2 行目以降の文字が長すぎます ({len(text)} 文字)。",
+            hint=f"{MAX_TEXT_LENGTH} 文字以内にしてください。",
+        )
+    if _INVALID_XML_CHARS.search(text):
+        raise FcpAssistError(f"{number} 件目: 2 行目以降の文字に使えない制御文字が含まれています。")
     return text
 
 
@@ -282,6 +297,8 @@ def add_titles(
     plans: list[tuple[ET.Element, TitleRequest, Template, Fraction, Fraction]] = []
     for number, request in enumerate(requests, start=1):
         validate_text(request.text, number)
+        for line in request.lines:
+            validate_line(line, number)
         if not 0 <= request.template < len(templates):
             raise FcpAssistError(
                 f"{number} 件目: テンプレート {request.template} がありません。",
@@ -295,6 +312,13 @@ def add_titles(
                 f"{number} 件目: 時刻が負です。", hint="0 以上で指定してください。"
             )
         template = templates[request.template]
+        boxes = len(template.title.findall("text"))
+        if len(request.lines) > max(boxes - 1, 0):
+            raise FcpAssistError(
+                f"{number} 件目: このテンプレートの文字の枠は {boxes} つです "
+                f"(本文 + 2 行目以降 {max(boxes - 1, 0)} つまで)。",
+                hint="lines を減らすか、枠の多いテンプレートを選んでください。",
+            )
         # 新しい版のタイトルを、古い版の文書に複製すると、古い版の定義では不正になることがある
         # (例: キーフレームの bezier は 1.15 から)。黙って不正なファイルを作らない。
         target_version = version_tuple(root.get("version", ""))
@@ -512,7 +536,7 @@ def _clone(
     title.set("offset", format_time_on_grid(local, grid))
     title.set("duration", format_time_on_grid(duration, grid))
     # 文字の差し替え
-    _set_text(title, request.text)
+    _set_text(title, request.text, request.lines)
     # text-style-def の id を、文書の中で重ならないように付け直す
     renamed: dict[str, str] = {}
     for definition in title.iter("text-style-def"):
@@ -531,15 +555,26 @@ def _clone(
     return title
 
 
-def _set_text(title: ET.Element, text: str) -> None:
-    """テンプレートの text の中身を、新しい文字に差し替える。
+def _set_text(title: ET.Element, text: str, lines: tuple[str, ...] = ()) -> None:
+    """テンプレートの文字の枠 (text) を、新しい文字に差し替える。
 
-    テンプレートに 2 つのラン (本文と、末尾の絵文字) があれば、その形に合わせる。
+    1 つ目の枠が本文、2 つ目以降が lines。lines が足りない枠は、空にする
+    (テンプレートに残っていた、過去の動画の文字を、そのまま出さないため)。
+    """
+    boxes = title.findall("text")
+    if not boxes:
+        raise FcpAssistError("このテンプレートには文字 (text) がありません。")
+    for number, box in enumerate(boxes):
+        value = text if number == 0 else (lines[number - 1] if number - 1 < len(lines) else "")
+        _fill_box(title, box, value)
+
+
+def _fill_box(title: ET.Element, box: ET.Element, text: str) -> None:
+    """1 つの枠の中身を、新しい文字に差し替える。
+
+    枠に 2 つのラン (本文と、末尾の絵文字) があれば、その形に合わせる。
     絵文字が無い文字では、2 つ目のラン (と、その text-style-def) を外す。
     """
-    box = title.find("text")
-    if box is None:
-        raise FcpAssistError("このテンプレートには文字 (text) がありません。")
     runs = [c for c in box if c.tag == "text-style"]
     if not runs:
         raise FcpAssistError("このテンプレートの文字の形式に対応していません (text-style が無い)。")

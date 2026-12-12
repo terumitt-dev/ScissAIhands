@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.15">
+    <resources>
+        <format id="r1" name="FFVideoFormat1080p30" frameDuration="100/3000s" width="1920" height="1080" colorSpace="1-1-1 (Rec. 709)"/>
+        <asset id="r2" name="clipT" start="0s" duration="90000/3000s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+            <media-rep kind="original-media" src="file:///Volumes/Example/clipT.mov"/>
+        </asset>
+        <effect id="r3" name="Basic Title" uid=".../Titles.localized/Build In:Out.localized/Basic Title.localized/Basic Title.moti"/>
+        <effect id="r4" name="Lower Third" uid=".../Titles.localized/Lower Thirds.localized/Example.localized/Example.moti"/>
+    </resources>
+    <library location="file:///Volumes/Example/Example.fcpbundle/">
+        <event name="Example Event">
+            <project name="Titled" modDate="2026-12-01 10:00:00 +0900">
+                <sequence format="r1" duration="30000/3000s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">
+                    <spine>
+                        <asset-clip ref="r2" offset="0s" name="clipT" start="33000/3000s" duration="30000/3000s" format="r1" tcFormat="NDF">
+                            <title ref="r3" lane="1" offset="39000/3000s" name="見出し - Bumper" start="3600s" duration="6000/3000s">
+                                <param name="Position" key="9999/999166631/999166633/1/100/101" value="-100 200"/>
+                                <param name="Custom Speed" key="9999/1/2/3">
+                                    <keyframeAnimation>
+                                        <keyframe time="0s" value="0" interp="bezier"/>
+                                        <keyframe time="1s" value="1" interp="bezier"/>
+                                    </keyframeAnimation>
+                                </param>
+                                <text>
+                                    <text-style ref="ts1">見出し</text-style>
+                                    <text-style ref="ts2">👍</text-style>
+                                </text>
+                                <text>
+                                    <text-style ref="ts5">過去の試合名</text-style>
+                                    <text-style ref="ts6">ブ</text-style>
+                                </text>
+                                <text-style-def id="ts1">
+                                    <text-style font="Helvetica" fontSize="120" fontColor="0.9 0.2 0.9 1" bold="1" alignment="center"/>
+                                </text-style-def>
+                                <text-style-def id="ts5">
+                                    <text-style font="Helvetica" fontSize="60" fontColor="0.1 0.1 0.1 1" alignment="center"/>
+                                </text-style-def>
+                                <text-style-def id="ts6">
+                                    <text-style font="Helvetica" fontSize="60" fontColor="0.1 0.1 0.1 1" alignment="center"/>
+                                </text-style-def>
+                                <text-style-def id="ts2">
+                                    <text-style font="Helvetica" fontSize="120" fontColor="0.9 0.2 0.9 1" bold="1" alignment="center"/>
+                                </text-style-def>
+                            </title>
+                        </asset-clip>
+                    </spine>
+                </sequence>
+            </project>
+        </event>
+    </library>
+</fcpxml>

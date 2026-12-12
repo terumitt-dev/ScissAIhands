@@ -1096,7 +1096,7 @@ def build_from_plan_file(
     file_path, source = resolve_fcpxml_file(path, root_dir)
     parsed = _load_plan_file(plan_path, root_dir)
     templates: list[titles.Template] = []
-    if parsed.telops:
+    if parsed.telops or parsed.intro:
         templates = _load_templates(template_sources or [path], root_dir)
 
     tail = None
@@ -1114,9 +1114,12 @@ def build_from_plan_file(
             "cuts": len(parsed.cuts),
             "slowmo": len(parsed.slowmo),
             "telops": len(parsed.telops),
+            "intro": 1 if parsed.intro else 0,
             "outro": 1 if parsed.outro else 0,
         },
     }
+    if "intro" in applied:
+        result["intro"] = applied["intro"]
     if "outro" in applied:
         result["outro"] = applied["outro"]
     if dry_run:
