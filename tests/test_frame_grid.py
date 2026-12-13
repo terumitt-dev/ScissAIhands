@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import xml.etree.ElementTree as ET  # noqa: S405
 from fractions import Fraction
@@ -33,7 +34,11 @@ FULL = {
 
 
 def off_grid(root: ET.Element) -> list[tuple[str, str, str]]:
-    """フレームの境界上にない offset / duration (要素の名前, 項目, 値) の一覧。"""
+    """FCP が「編集フレームの境界上にありません」と警告する値 (要素の名前, 項目, 値) の一覧。
+
+    実際の取り込みで確かめた規則: spine 直下の要素の offset はそのまま、重ねた要素の offset は
+    親の start からの相対位置、duration は長さそのものが、フレームの整数倍であること。
+    """
     sequence = root.find(".//sequence")
     fmt = next(
         f for f in root.find("resources").findall("format") if f.get("id") == sequence.get("format")
@@ -41,17 +46,22 @@ def off_grid(root: ET.Element) -> list[tuple[str, str, str]]:
     fd = parse_time(fmt.get("frameDuration"))
     found: list[tuple[str, str, str]] = []
 
-    def walk(element: ET.Element) -> None:
-        for child in element:
+    def on_grid(value: Fraction) -> bool:
+        return (value / fd).denominator == 1
+
+    def walk(parent: ET.Element, *, in_spine: bool) -> None:
+        origin = Fraction(0) if in_spine else parse_time(parent.get("start", "0s"))
+        for child in parent:
             if child.tag in _SKIP:
                 continue
-            for key in ("offset", "duration"):
-                value = child.get(key)
-                if value is not None and (parse_time(value) / fd).denominator != 1:
-                    found.append((child.get("name") or child.tag, key, value))
-            walk(child)
+            offset, duration = child.get("offset"), child.get("duration")
+            if offset is not None and not on_grid(parse_time(offset) - origin):
+                found.append((child.get("name") or child.tag, "offset", offset))
+            if duration is not None and not on_grid(parse_time(duration)):
+                found.append((child.get("name") or child.tag, "duration", duration))
+            walk(child, in_spine=False)
 
-    walk(sequence)
+    walk(sequence.find("spine"), in_spine=True)
     return found
 
 
@@ -86,22 +96,41 @@ def test_the_whole_plan_has_no_off_grid_values_at_30_fps(projects_dir):
     assert off_grid(_build(projects_dir, RAW_30, FULL)) == []
 
 
+def _absolute_children(root: ET.Element) -> dict[str, tuple[Fraction, Fraction]]:
+    """重ねた要素の (できあがりの中の開始, 終わり)。親の start からの相対位置で、絶対位置にする。"""
+    out: dict[str, tuple[Fraction, Fraction]] = {}
+    for parent in root.find(".//spine").iter():
+        if parent.tag != "video" or parent.get("lane"):
+            continue
+        for child in parent:
+            if child.tag in ("video", "title") and child.get("lane"):
+                begin = (
+                    parse_time(parent.get("offset"))
+                    + parse_time(child.get("offset"))
+                    - parse_time(parent.get("start", "0s"))
+                )
+                out[child.get("name")] = (begin, begin + parse_time(child.get("duration")))
+    return out
+
+
 def test_snapped_times_stay_within_half_a_frame_of_the_original(projects_dir):
     source = ET.parse(projects_dir / OUTRO).getroot()  # noqa: S314
+    spine = source.find(".//spine")
+    # 元の締めの中での位置 (締めの先頭からの相対)
+    first_offset = parse_time(next(c for c in spine if c.tag == "video").get("offset"))
     original = {
-        c.get("name"): (parse_time(c.get("offset")), parse_time(c.get("duration")))
-        for c in source.iter()
-        if c.tag in ("video", "title") and c.get("lane")
+        name: (begin - first_offset, end - first_offset)
+        for name, (begin, end) in _absolute_children(source).items()
     }
     root = _build(projects_dir, RAW_2997, {"schema_version": 1, "outro": {"source": OUTRO}})
+    produced = _absolute_children(root)
+    start = parse_time(next(c for c in root.find(".//spine") if c.tag == "video").get("offset"))
     fd = Fraction(1001, 30000)
-    assert original
-    for child in root.find(".//spine").iter():
-        if child.tag in ("video", "title") and child.get("lane"):
-            offset, duration = original[child.get("name")]
-            assert abs(parse_time(child.get("offset")) - offset) <= fd / 2
-            assert abs(parse_time(child.get("duration")) - duration) <= fd / 2
-            assert parse_time(child.get("duration")) >= fd  # 0 にならない
+    assert original and original.keys() == produced.keys()
+    for name, (begin, end) in produced.items():
+        assert abs((begin - start) - original[name][0]) <= fd / 2 + Fraction(1, 10**6)
+        assert abs((end - start) - original[name][1]) <= fd / 2 + Fraction(1, 10**6)
+        assert end - begin >= fd  # 0 にならない
 
 
 def test_same_frame_rate_leaves_the_children_untouched(projects_dir):
@@ -150,3 +179,58 @@ def test_a_very_short_child_keeps_at_least_one_frame(projects_dir):
     root = ET.parse(projects_dir / result["output"]).getroot()  # noqa: S314
     out = next(c for c in root.find(".//spine").iter("video") if c.get("lane"))
     assert parse_time(out.get("duration")) == Fraction(1001, 30000)
+
+
+def test_neighbouring_children_stay_contiguous_when_the_frame_rate_differs(projects_dir):
+    """同じレーンで連続するテロップは、変換後も重ならず空かない (別々に丸めない)。"""
+    tree = ET.parse(projects_dir / OUTRO)  # noqa: S314
+    root = tree.getroot()
+    root.find("resources").find("format").set("frameDuration", "1/25s")
+    parent = next(c for c in root.find(".//spine") if c.tag == "video")
+    origin = parse_time(parent.get("start"))
+    for old in [c for c in parent if c.tag in ("video", "title")]:
+        parent.remove(old)
+    template = ET.parse(projects_dir / OUTRO).getroot().find(".//title")  # noqa: S314
+    for number, text in enumerate(("A", "B", "C")):
+        title = copy.deepcopy(template)
+        title.set("name", text)
+        title.set("lane", "2")
+        title.set("offset", format_seconds(origin + Fraction(3 * number + 3, 25)))
+        title.set("duration", "3/25s")
+        parent.append(title)
+    tree.write(projects_dir / "adjacent.fcpxml", encoding="utf-8", xml_declaration=True)
+    (projects_dir / "p.json").write_text(
+        json.dumps({"schema_version": 1, "outro": {"source": "adjacent.fcpxml"}}), encoding="utf-8"
+    )
+    result = service.build_from_plan_file(RAW_30, "p.json")
+    out = ET.parse(projects_dir / result["output"]).getroot()  # noqa: S314
+    spans = sorted(_absolute_children(out).values())
+    assert len(spans) == 3
+    for (_, end), (begin, _) in zip(spans, spans[1:], strict=False):
+        assert end == begin  # 元は、ぴったり隣り合っている
+
+
+def format_seconds(value: Fraction) -> str:
+    return f"{value.numerator}/{value.denominator}s"
+
+
+def test_nested_children_are_snapped_relative_to_their_own_parent(projects_dir):
+    """重ねた要素に、さらに重ねた要素があるときも、それぞれの親の start からの位置で合わせる。"""
+    tree = ET.parse(projects_dir / OUTRO)  # noqa: S314
+    logo = next(c for c in tree.getroot().iter("video") if c.get("lane"))
+    logo.set("start", "3600s")
+    nested = ET.SubElement(logo, "title", {"ref": "r6", "lane": "1", "name": "入れ子"})
+    nested.set("offset", "3600s")
+    nested.set("start", "3600s")
+    nested.set("duration", "1000/3000s")
+    text = ET.SubElement(nested, "text")
+    ET.SubElement(text, "text-style", {"ref": "tsN"}).text = "入れ子"
+    definition = ET.SubElement(nested, "text-style-def", {"id": "tsN"})
+    ET.SubElement(definition, "text-style", {"font": "Helvetica", "fontSize": "50"})
+    tree.write(projects_dir / "nested.fcpxml", encoding="utf-8", xml_declaration=True)
+    (projects_dir / "p.json").write_text(
+        json.dumps({"schema_version": 1, "outro": {"source": "nested.fcpxml"}}), encoding="utf-8"
+    )
+    result = service.build_from_plan_file(RAW_2997, "p.json")
+    root = ET.parse(projects_dir / result["output"]).getroot()  # noqa: S314
+    assert off_grid(root) == []
