@@ -183,6 +183,29 @@ def _remap_resources(
     return mapping, counts
 
 
+_TIMED_TAGS = frozenset(
+    {"video", "title", "asset-clip", "clip", "audio", "gap", "ref-clip", "mc-clip", "sync-clip"}
+)
+
+
+def _snap_children_to_grid(item: ET.Element, fd: Fraction, grid: int) -> None:
+    """重ねた要素 (ロゴ・テロップなど) の offset と duration を、付ける先のフレームの整数倍にする。
+
+    FCP は、offset と duration が編集フレームの境界上にないと、取り込みで警告を出す
+    (元と付ける先のフレームレートが違うと、起きる)。元の値に最も近いフレームにする。
+    start は、素材やテンプレートの中の時間なので、そのままにする。
+    """
+    for element in item.iter():
+        if element is item or element.tag not in _TIMED_TAGS:
+            continue
+        offset, duration = element.get("offset"), element.get("duration")
+        if offset is not None:
+            element.set("offset", format_time_on_grid(round(parse_time(offset) / fd) * fd, grid))
+        if duration is not None:
+            frames = max(1, round(parse_time(duration) / fd))
+            element.set("duration", format_time_on_grid(frames * fd, grid))
+
+
 def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -> dict[str, Any]:
     """root の spine の最後に、締めを付ける。root は呼び出し側が読み込んだ複製。"""
     target = version_tuple(root.get("version", ""))
@@ -228,6 +251,7 @@ def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -
             last = first + fd
         item.set("offset", format_time_on_grid(start + first, grid))
         item.set("duration", format_time_on_grid(last - first, grid))
+        _snap_children_to_grid(item, fd, grid)
         make_style_ids_unique(item, taken, placed_styles)
         item.tail = inner if number < len(tail.items) - 1 else last_tail  # 整形のための空白
         seq.spine.append(item)
@@ -250,9 +274,9 @@ def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -
         tail.frame_duration != fd
     ):
         notes.append(
-            "締めの元と付ける先のフレームレートが違います。背景などの長さと位置は付ける先の"
-            "フレームに合わせましたが、重ねたロゴやテロップの時刻は元のままです。"
-            "FCP で取り込んで、確認してください。"
+            "締めの元と付ける先のフレームレートが違います。長さと位置は、付ける先のフレームに"
+            "合わせました (重ねたロゴやテロップは、最も近いフレームに寄せたので、最大で半フレーム"
+            "ずれます)。"
         )
     return {
         "items": len(tail.items),
