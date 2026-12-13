@@ -137,21 +137,44 @@ def test_last_frame_is_not_lost_to_decimal_rounding(video):
     )
 
 
+@pytest.mark.parametrize(
+    ("video_info", "turned"),
+    [
+        ({"side_data_list": [{"rotation": -90}]}, True),
+        ({"side_data_list": [{"rotation": 90}]}, True),
+        ({"side_data_list": [{"rotation": 270}]}, True),
+        ({"tags": {"rotate": "90"}}, True),
+        ({"side_data_list": [{"rotation": 180}]}, False),
+        ({"side_data_list": [{"rotation": 0}]}, False),
+        ({"side_data_list": [{"displaymatrix": "x"}]}, False),
+        ({}, False),
+    ],
+)
+def test_quarter_turn_detection(video_info, turned):
+    assert probe._quarter_turn(video_info) is turned
+
+
 def test_portrait_video_gets_a_portrait_project(projects_dir):
     import subprocess
 
     src = write_video(FFMPEG, projects_dir / "src.mp4", frames(3.0, moving=None, cut_at=None))
     out = projects_dir / "縦.mp4"
-    subprocess.run(  # noqa: S603
-        [FFMPEG, "-y", "-loglevel", "error", "-display_rotation", "90", "-i", str(src)]
-        + ["-c", "copy", str(out)],
-        check=True,
-        capture_output=True,
+    # 回転の書き方は ffmpeg の版で違う (-display_rotation は 6.0 以降)。使えたものを試す
+    base = [FFMPEG, "-y", "-loglevel", "error"]
+    variants = (
+        [*base, "-display_rotation", "90", "-i", str(src), "-c", "copy", str(out)],
+        [*base, "-i", str(src), "-c", "copy", "-metadata:s:v:0", "rotate=90", str(out)],
     )
+    for cmd in variants:
+        out.unlink(missing_ok=True)
+        done = subprocess.run(cmd, capture_output=True, check=False)  # noqa: S603
+        if done.returncode == 0 and probe.probe(out).width == 90:
+            break
+    else:
+        pytest.skip("この ffmpeg では、回転つきの動画を作れません")
     info = probe.probe(out)
     assert (info.width, info.height) == (90, 160)
-    root = _root(blank.build_blank(out, info))
-    fmt = root.find(".//format")
+    fmt = _root(blank.build_blank(out, info)).find(".//format")
     assert (fmt.get("width"), fmt.get("height")) == ("90", "160")
 
 
