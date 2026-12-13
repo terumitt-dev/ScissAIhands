@@ -550,7 +550,8 @@ def test_zoom_away_from_the_transition_is_accepted(projects_dir):
     assert len([c for c in root.find(".//spine") if c.tag == "transition"]) == 1  # 残っている
 
 
-@pytest.mark.parametrize(("start", "end"), [(10.0, 10.2), (10.2, 10.4), (10.4, 10.6)]  # どれも 2 つ目のクリップの中)
+# どれも、2 つ目のクリップの中で、トランジション (9.5〜10.5 秒) にかかる範囲
+@pytest.mark.parametrize(("start", "end"), [(10.0, 10.2), (10.2, 10.4), (10.4, 10.6)])
 def test_any_overlap_with_the_transition_is_refused(projects_dir, start, end):
     root = _connected_root(projects_dir)
     spec = zoom.ZoomSpec(
