@@ -1298,19 +1298,20 @@ def verify_style_guide_file(path: str, *, habits_path: str | None = None) -> dic
 
 
 _AI_PLAN_KEYS = frozenset({"title", "cuts", "slowmo", "zoom", "telops", "intro"})
-DURATION_SLACK_S = 1.0  # 理解メモの長さより、これだけ超えた時刻までは、許す (丸めのため)
+DURATION_SLACK_S = 1.0  # 調べた範囲の前後に、これだけの余裕を許す (丸めのため)
 
 
 def _plan_from_ai(
     data: dict[str, Any],
     *,
-    templates: int,
-    window: tuple[float, float] | None,
+    template_seconds: list[float | None],
+    window: tuple[float, float],
     outro_source: str | None,
 ) -> dict[str, Any]:
     """AI の返答 (スキーマに合うはずの JSON) を、プランにする。信用せず、ここで検査する。
 
     window は、理解メモが調べた範囲 (開始, 終わり。動画ファイルの先頭からの秒)。
+    template_seconds は、各テンプレートの、表示の長さ (番号順)。テロップが長さを省くと使われる。
     """
     unexpected = sorted(set(data) - _AI_PLAN_KEYS)
     if unexpected:  # 締め・素材の位置など、AI に決めさせない項目が混ざっていたら、断る
@@ -1337,23 +1338,24 @@ def _plan_from_ai(
     parsed = plan.parse_plan(plan_data)  # 形と値の検査 (AI の返答でも、同じ)
     used = [t.template for t in parsed.telops] + ([parsed.intro.template] if parsed.intro else [])
     for index in used:
-        if index >= templates:
+        if index >= len(template_seconds):
             raise FcpAssistError(
                 f"AI が、一覧にないテンプレート ({index}) を選びました。",
                 hint="もう一度試すか、テンプレートの一覧 (過去の FCPXML) を確かめてください。",
             )
-    if window is not None:
-        low, high = window[0] - DURATION_SLACK_S, window[1] + DURATION_SLACK_S
-        times = [t for c in parsed.cuts for t in (c.start, c.end)]
-        times += [t for s_ in parsed.slowmo for t in (s_.start, s_.end)]
-        times += [t for z in parsed.zoom for t in (z.start, z.end)]
-        times += [t.time for t in parsed.telops]
-        times += [t.time + (t.duration or 0) for t in parsed.telops]
-        if any(not low <= float(t) <= high for t in times):
-            raise FcpAssistError(
-                "AI が、調べた範囲の外の時刻を返しました。",
-                hint=f"調べたのは、動画の {window[0]:g}〜{window[1]:g} 秒です。もう一度試して。",
-            )
+    low, high = window[0] - DURATION_SLACK_S, window[1] + DURATION_SLACK_S
+    times = [t for c in parsed.cuts for t in (c.start, c.end)]
+    times += [t for s_ in parsed.slowmo for t in (s_.start, s_.end)]
+    times += [t for z in parsed.zoom for t in (z.start, z.end)]
+    for telop in parsed.telops:
+        # 長さを省くと、テンプレートの長さで表示される (add_titles と同じ)
+        shown = telop.duration if telop.duration is not None else template_seconds[telop.template]
+        times += [telop.time, telop.time + (shown or 0)]
+    if any(not low <= float(t) <= high for t in times):
+        raise FcpAssistError(
+            "AI が、調べた範囲の外の時刻を返しました。",
+            hint=f"調べたのは、動画の {window[0]:g}〜{window[1]:g} 秒です。もう一度試して。",
+        )
     return plan_data
 
 
@@ -1383,7 +1385,15 @@ def propose_plan_file(
         raise FcpAssistError(
             "理解メモの形式が不正です。", hint="understand_video の結果を指定します。"
         )
+    window = ai_prompts.analyzed_window(notes)
+    if window is None:  # 時刻の検査ができないので、AI に送る前に断る (手で壊したメモなど)
+        raise FcpAssistError(
+            "理解メモに、調べた範囲 (analyzed) がありません。",
+            hint="understand_video で、理解メモを作り直してください。",
+        )
     templates = _load_templates(template_sources, root_dir)
+    descriptors = titles.list_descriptors(templates)
+    template_seconds = [d.get("duration_seconds") for d in descriptors]
     claims: list[str] = []
     if style_guide:
         checked = verify_style_guide_file(style_guide)
@@ -1397,7 +1407,7 @@ def propose_plan_file(
         previous = {k: v for k, v in loaded.items() if k != "outro"}
     prompt = ai_prompts.build_plan_prompt(
         notes=ai_prompts.compact_notes(notes),
-        templates=ai_prompts.compact_templates(titles.list_descriptors(templates)),
+        templates=ai_prompts.compact_templates(descriptors),
         claims=claims,
         request=request,
         feedback=feedback,
@@ -1408,8 +1418,8 @@ def propose_plan_file(
     result = ai_runner.run_structured(backend, prompt, PLAN_SCHEMA)
     plan_data = _plan_from_ai(
         result.data,
-        templates=len(templates),
-        window=ai_prompts.analyzed_window(notes),
+        template_seconds=template_seconds,
+        window=window,
         outro_source=outro_source,
     )
     saved = save_plan_file(plan_data, name or "AI案")

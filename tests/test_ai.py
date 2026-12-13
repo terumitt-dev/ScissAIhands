@@ -539,3 +539,47 @@ def test_the_prompt_tells_the_ai_which_part_of_the_video_was_analysed():
     assert prompts.analyzed_window({"analyzed": {}}) is None and prompts.analyzed_window({}) is None
     assert prompts.analyzed_window({"analyzed": {"start": "x", "seconds": 5}}) is None
     assert "analyzed_range" in prompts.RULES
+
+
+# --- レビュー指摘: 長さを省いたテロップ / 調べた範囲の無いメモ ---------------------------------
+
+
+def test_a_telop_without_a_duration_is_checked_with_the_templates_default_length(
+    projects_dir, fake
+):
+    """解析範囲 0〜15 秒、テロップが 14.5 秒、テンプレートの長さが 2.8 秒 → 17.3 秒で、範囲の外。"""
+    notes = {**NOTES, "analyzed": {"start": "0.000", "seconds": 15.0}}
+    (projects_dir / "short.notes.json").write_text(json.dumps(notes, ensure_ascii=False))
+    reply = {
+        **GOOD_REPLY,
+        "cuts": [],
+        "slowmo": [],
+        "telops": [{"time": 14.5, "text": "a", "template": 0, "reason": "案"}],  # 長さを省く
+    }
+    fake.reply(reply)
+    with pytest.raises(FcpAssistError, match="範囲の外"):
+        service.propose_plan_file("short.notes.json", template_sources=TEMPLATES)
+
+
+def test_a_telop_without_a_duration_that_fits_is_accepted(projects_dir, notes_file, fake):
+    reply = {
+        **GOOD_REPLY,
+        "cuts": [],
+        "slowmo": [],
+        "telops": [{"time": 10.0, "text": "a", "template": 0, "reason": "案"}],
+    }
+    fake.reply(reply)
+    assert service.propose_plan_file(notes_file, template_sources=TEMPLATES)["sent"] is True
+
+
+@pytest.mark.parametrize("analyzed", [None, {}, {"start": "0"}, {"seconds": "x"}, "x"])
+def test_a_note_without_a_usable_analysed_range_is_refused_before_calling_the_ai(
+    projects_dir, fake, analyzed
+):
+    notes = {k: v for k, v in NOTES.items() if k != "analyzed"}
+    if analyzed is not None:
+        notes["analyzed"] = analyzed
+    (projects_dir / "bad.notes.json").write_text(json.dumps(notes, ensure_ascii=False))
+    with pytest.raises(FcpAssistError, match="調べた範囲"):
+        service.propose_plan_file("bad.notes.json", template_sources=TEMPLATES)
+    assert not fake.called()

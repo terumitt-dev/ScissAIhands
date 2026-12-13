@@ -44,7 +44,9 @@ def analyzed_window(notes: dict[str, Any]) -> tuple[float, float] | None:
     途中の区間だけを調べたメモ (--start / --duration) では、時刻は、動画ファイルの先頭からの秒で、
     開始位置が足されている。
     """
-    analyzed = notes.get("analyzed", {})
+    analyzed = notes.get("analyzed")
+    if not isinstance(analyzed, dict):
+        return None
     try:
         start = float(analyzed.get("start", 0))
         length = float(analyzed["seconds"])
