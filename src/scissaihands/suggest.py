@@ -108,12 +108,13 @@ def _peaks(
 
 def _motion_after(
     segments: list[tuple[float, float, float]], time: float, length: float
-) -> float | None:
-    """音のあと (time から length 秒) の区間の、動きの最大。区間が無ければ None。
+) -> tuple[float, float] | None:
+    """音のあと (time から length 秒) の区間の、動きの最大と、その区間の終わり。無ければ None。
 
     音をまたぐ区間は、音の前の動き (投球や構え) を含むので、使わない (音の「あと」だけを見る)。
+    終わりは、見せ場の根拠にした動きを、カットに残すために使う。
     """
-    inside = [m for a, b, m in segments if a >= time - 0.01 and a < time + length]
+    inside = [(m, b) for a, b, m in segments if a >= time - 0.01 and a < time + length]
     return max(inside) if inside else None
 
 
@@ -154,7 +155,7 @@ def _merge(ranges: list[list[float]], gap: float) -> list[list[float]]:
 
 def _clean_text(text: str) -> str:
     """テロップの文字にする。制御文字を取り除き、テロップの上限の長さで切る。"""
-    return _CONTROL.sub("", text).strip()[: titles.MAX_TEXT_LENGTH]
+    return _CONTROL.sub("", text).strip()[: titles.MAX_TEXT_LENGTH].strip()
 
 
 def suggest(
@@ -186,9 +187,16 @@ def suggest(
 
     scored: list[dict[str, Any]] = []
     for time, db in _peaks(notes, params, window):
-        peak_motion = _motion_after(segments, time, params.look_after_s)
-        ratio = (peak_motion / baseline) if (peak_motion is not None and baseline) else None
-        scored.append({"peak": time, "strength_db": db, "motion_ratio": ratio})
+        found = _motion_after(segments, time, params.look_after_s)
+        ratio = (found[0] / baseline) if (found is not None and baseline) else None
+        scored.append(
+            {
+                "peak": time,
+                "strength_db": db,
+                "motion_ratio": ratio,
+                "motion_until": found[1] if found is not None else None,
+            }
+        )
     qualified = [
         h for h in scored if h["motion_ratio"] is not None and h["motion_ratio"] >= params.min_ratio
     ]
@@ -196,16 +204,23 @@ def suggest(
     qualified.sort(key=lambda h: h["strength_db"], reverse=True)
     chosen: list[dict[str, Any]] = []
     suppressed = 0
-    for (
-        candidate
-    ) in qualified:  # 強いものから。すでに選んだ見せ場の近くの、弱い音は、あと始末とみなす
-        if any(abs(candidate["peak"] - c["peak"]) <= params.cooldown_s for c in chosen):
-            suppressed += 1
+    over_limit = 0
+    # 強いものから。すでに選んだ見せ場の、すぐあとの弱い音は、あと始末とみなす
+    for candidate in qualified:
+        if any(0 <= candidate["peak"] - c["peak"] <= params.cooldown_s for c in chosen):
+            suppressed += 1  # 見せ場の、すぐあとの音
         elif len(chosen) < params.max_highlights:
             chosen.append(candidate)
+        else:
+            over_limit += 1
     if suppressed:
         warnings.append(
             f"見せ場のすぐあとの、弱い音 {suppressed} 件は、あと始末の動きとして除きました。"
+        )
+    if over_limit:
+        warnings.append(
+            f"見せ場の候補が上限 ({params.max_highlights} か所) を超えたため、"
+            f"音の弱い {over_limit} か所を除きました。"
         )
     confidence = "medium"
     if not chosen and scored:
@@ -228,12 +243,20 @@ def suggest(
     for h in chosen:
         threshold = (baseline or 0) * params.sustain_ratio
         end = _end_of_motion(segments, h["peak"], threshold, params, window[1])
+        if h["motion_ratio"] is not None and h["motion_until"] is not None:
+            # 見せ場にした根拠の動きが、カットの外に出ないようにする (音の直後が静かな場合)
+            end = min(max(end, h["motion_until"]), window[1])
         start = max(window[0], h["peak"] - params.lead_s)
         h["window"] = [round(start, 2), round(end, 2)]
         ranges.append([start, end])
     cuts = _merge(ranges, params.merge_gap_s)
 
-    cut_reason = f"強い音と、そのあとの動きの増加から。要確認 ({len(chosen)} か所の見せ場の候補)"
+    if confidence == "low":  # 動きの増加を確かめていないのに、「増加から」とは書かない
+        cut_reason = "最も強い音だけから (動きの増加は未確認・自信が低い)。要確認"
+    else:
+        cut_reason = (
+            f"強い音と、そのあとの動きの増加から。要確認 ({len(chosen)} か所の見せ場の候補)"
+        )
     plan_cuts = [
         {"start": round(a, 2), "end": round(b, 2), "reason": cut_reason[:MAX_REASON]}
         for a, b in cuts

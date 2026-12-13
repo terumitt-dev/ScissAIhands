@@ -487,3 +487,87 @@ def test_notes_never_get_an_empty_list_when_the_motion_segments_were_omitted(
     monkeypatch.setattr(service, "analyze_motion_file", omitted)
     notes = service.understand_video_file("a.mp4", use_speech=False, save=False)
     assert "motion_segments" not in notes and notes["motion_segments_omitted"] is True
+
+
+# --- レビュー指摘 (Codex・Claude) -----------------------------------------------------------
+
+
+def _notes_with(motion_at: dict[int, float], peaks: list[dict]):
+    motion = [1.3] * 21
+    for index, value in motion_at.items():
+        motion[index] = value
+    return _notes(
+        audio_peaks=peaks,
+        motion_segments=[[i * 2.0, min((i + 1) * 2.0, 41.0), m] for i, m in enumerate(motion)],
+    )
+
+
+def test_the_motion_that_made_it_a_highlight_stays_inside_the_cut_even_after_a_quiet_gap():
+    """音のすぐあとが静かで、その次に動きが増える。見せ場にした根拠の動き (12〜14 秒) を、残す。"""
+    notes = _notes_with({6: 3.9}, [{"peak": "9.0", "score_db": 38.0}])
+    result = suggest.suggest(notes)
+    (cut,) = result["plan"]["cuts"]
+    assert cut["start"] <= 9.0 - 2.0 and cut["end"] >= 14.0  # 12〜14 秒の動きまで
+    _validated(result)
+
+
+def test_the_cut_end_still_respects_the_window_when_the_justifying_motion_is_at_the_end():
+    notes = _notes_with({20: 4.0}, [{"peak": "37.5", "score_db": 38.0}])  # 40〜41 秒の動き
+    (cut,) = suggest.suggest(notes)["plan"]["cuts"]
+    assert cut["end"] <= 41.0
+
+
+def test_the_low_confidence_cut_does_not_claim_a_rise_in_motion():
+    """動きの増加を確かめていないのに、「動きの増加から」と書かない。"""
+    notes = _notes_with({}, [{"peak": "20.0", "score_db": 38.0}])  # 動きは変わらない
+    result = suggest.suggest(notes)
+    assert result["confidence"] == "low"
+    reason = result["plan"]["cuts"][0]["reason"]
+    assert "動きの増加から" not in reason and "未確認" in reason and "自信が低い" in reason
+
+
+def test_the_confident_cut_still_explains_the_rise_in_motion():
+    reason = suggest.suggest(_notes())["plan"]["cuts"][0]["reason"]
+    assert "動きの増加から" in reason and "未確認" not in reason
+
+
+def test_a_weak_sound_before_the_highlight_is_not_treated_as_aftermath():
+    """見せ場の「前」の弱い音は、あと始末ではない。動きが増えていれば、別の見せ場になる。"""
+    motion_at = {
+        3: 3.0,
+        4: 3.0,
+        5: 3.5,
+        6: 3.5,
+    }  # 5.0 秒のあと (6〜10 秒) と、9.5 秒のあと (10〜14 秒)
+    peaks = [
+        {"peak": "5.0", "score_db": 30.0},
+        {"peak": "9.5", "score_db": 40.0},
+    ]  # 弱い方が 4.5 秒前
+    result = suggest.suggest(_notes_with(motion_at, peaks))
+    assert [h["peak"] for h in result["highlights"]] == [5.0, 9.5]
+    assert not any("あと始末" in w for w in result["warnings"])
+
+
+def test_a_weak_sound_right_after_the_highlight_is_still_aftermath():
+    motion_at = {9: 3.5, 10: 3.5, 11: 3.5}
+    peaks = [{"peak": "19.5", "score_db": 40.0}, {"peak": "23.0", "score_db": 30.0}]
+    assert [h["peak"] for h in suggest.suggest(_notes_with(motion_at, peaks))["highlights"]] == [
+        19.5
+    ]
+
+
+def test_highlights_dropped_by_the_limit_are_reported():
+    motion = [3.0 if i % 4 == 2 else 1.0 for i in range(21)]
+    notes = _notes(
+        audio_peaks=[{"peak": f"{i * 8 + 1.0}", "score_db": 40.0 - i} for i in range(5)],
+        motion_segments=[[i * 2.0, min((i + 1) * 2.0, 41.0), m] for i, m in enumerate(motion)],
+    )
+    result = suggest.suggest(notes, suggest.Params(max_highlights=2, min_ratio=1.5))
+    assert len(result["highlights"]) == 2
+    assert any("上限 (2 か所)" in w and "除きました" in w for w in result["warnings"])
+
+
+def test_trailing_spaces_after_cutting_a_long_text_are_removed():
+    text = "あ" * 99 + " " + "い" * 20  # 100 文字で切ると、末尾が空白になる
+    (telop,) = suggest.suggest(_notes(speech=_speech((34.2, 34.8, text))))["plan"]["telops"]
+    assert telop["text"] == "あ" * 99 and not telop["text"].endswith(" ")
