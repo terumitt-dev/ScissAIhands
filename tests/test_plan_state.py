@@ -1,0 +1,190 @@
+"""プラン画面の状態: ON/OFF、微調整、承認の前後。"""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from scissaihands.app import plan_state as ps
+from scissaihands.errors import FcpAssistError
+
+BASE = {
+    "schema_version": 1,
+    "title": "t",
+    "cuts": [{"start": 31.0, "end": 38.0}, {"start": 40.0, "end": 45.0}],
+    "slowmo": [{"start": 33.4, "end": 34.4, "speed": 50}],
+    "zoom": [{"start": 41, "end": 43, "to": {"x": 0.7, "y": 0.4, "scale": 1.5}}],
+    "telops": [
+        {"time": 33.6, "text": "ブンッ", "duration": 0.6, "template": 6},
+        {"time": 35.2, "text": "余韻", "duration": 1.8, "template": 3},
+    ],
+    "intro": {"text": "試合名", "template": 0},
+}
+
+
+def make(**kw):
+    return ps.PlanState(copy.deepcopy(BASE), duration_s=kw.get("duration", 60))
+
+
+def test_starts_as_draft_and_all_on():
+    s = make()
+    assert s.status == ps.DRAFT
+    assert [s.count(k) for k in ps.KINDS] == [2, 1, 1, 2]
+    assert all(s.enabled(k, i) for k in ps.KINDS for i in range(s.count(k)))
+    assert s.intro_enabled
+
+
+def test_invalid_plan_is_rejected_at_start():
+    with pytest.raises(FcpAssistError):
+        ps.PlanState({"schema_version": 2})
+
+
+def test_plan_for_build_requires_approval():
+    s = make()
+    with pytest.raises(FcpAssistError):
+        s.plan_for_build()
+    s.approve()
+    assert s.plan_for_build()["cuts"] == BASE["cuts"]
+
+
+def test_off_items_are_dropped_from_plan():
+    s = make()
+    s.set_enabled("telops", 0, False)
+    s.set_enabled("zoom", 0, False)
+    s.set_intro_enabled(False)
+    s.approve()
+    out = s.plan_for_build()
+    assert [t["text"] for t in out["telops"]] == ["余韻"]
+    assert out["zoom"] == []
+    assert "intro" not in out
+    assert s.status == ps.APPROVED
+
+
+def test_edit_after_approval_cancels_it():
+    s = make()
+    s.approve()
+    s.set_telop_text(0, "ズバッ")
+    assert s.status == ps.EDITED
+    with pytest.raises(FcpAssistError):
+        s.plan_for_build()
+
+
+def test_setting_same_enabled_value_is_not_an_edit():
+    s = make()
+    s.approve()
+    s.set_enabled("telops", 0, True)
+    assert s.status == ps.APPROVED
+
+
+def test_nudge_moves_by_tenths_without_float_drift():
+    s = make()
+    v = 33.6
+    for _ in range(3):
+        v = s.nudge("telops", 0, "time", 1)
+    assert v == 33.9
+    assert s.nudge("cuts", 0, "start", -1) == 30.9
+    assert s.item("cuts", 0)["start"] == 30.9
+
+
+def test_nudge_rejects_out_of_range_and_keeps_value():
+    s = make(duration=46)
+    with pytest.raises(FcpAssistError):
+        s.nudge("cuts", 1, "end", 20)  # 45 → 47 > 46
+    assert s.item("cuts", 1)["end"] == 45.0
+    s2 = ps.PlanState({"schema_version": 1, "cuts": [{"start": 0.1, "end": 3}]}, 10)
+    with pytest.raises(FcpAssistError):
+        s2.nudge("cuts", 0, "start", -2)
+    assert s2.status == ps.DRAFT  # 失敗は直したことにならない
+
+
+def test_nudge_rejects_too_short_span_and_bad_args():
+    s = make()
+    with pytest.raises(FcpAssistError):
+        s.nudge("slowmo", 0, "end", -10)  # 34.4 → 33.4 で長さ 0
+    with pytest.raises(FcpAssistError):
+        s.nudge("telops", 0, "start", 1)
+    with pytest.raises(FcpAssistError):
+        s.nudge("cuts", 0, "start", 1.5)
+    with pytest.raises(FcpAssistError):
+        s.nudge("cuts", 0, "start", True)
+    with pytest.raises(FcpAssistError):
+        s.nudge("nope", 0, "start", 1)
+    with pytest.raises(FcpAssistError):
+        s.nudge("cuts", 5, "start", 1)
+    with pytest.raises(FcpAssistError):
+        s.nudge("cuts", -1, "start", 1)
+
+
+def test_telop_text_validation():
+    s = make()
+    with pytest.raises(FcpAssistError):
+        s.set_telop_text(0, "  ")
+    with pytest.raises(FcpAssistError):
+        s.set_telop_text(0, "a\x00b")
+    assert s.item("telops", 0)["text"] == "ブンッ"
+    s.set_intro_text("2026/12/13")
+    assert s.intro["text"] == "2026/12/13"
+
+
+def test_item_returns_copy():
+    s = make()
+    s.item("telops", 0)["text"] = "x"
+    assert s.item("telops", 0)["text"] == "ブンッ"
+    s.intro["text"] = "x"
+    assert s.intro["text"] == "試合名"
+
+
+def test_overlapping_cuts_block_approval():
+    s = make()
+    s.nudge("cuts", 0, "end", 30)  # 38 → 41、2 本目 (40–) と重なる
+    assert any("重なって" in p for p in s.problems())
+    with pytest.raises(FcpAssistError):
+        s.approve()
+    assert s.status == ps.EDITED
+
+
+def test_items_outside_kept_cuts_block_approval():
+    s = make()
+    s.set_enabled("cuts", 0, False)  # スローとテロップが残す範囲の外になる
+    found = s.problems()
+    assert any("スロー" in p for p in found)
+    assert any("テロップ" in p for p in found)
+    s.set_enabled("slowmo", 0, False)
+    s.set_enabled("telops", 0, False)
+    s.set_enabled("telops", 1, False)
+    assert s.problems() == []
+
+
+def test_zoom_overlapping_slowmo_blocks():
+    s = make()
+    s.nudge("zoom", 0, "start", -75)  # 41 → 33.5、スロー (33.4–34.4) と重なる
+    s.nudge("zoom", 0, "end", -70)  # 43 → 36
+    assert any("スローと重なって" in p for p in s.problems())
+
+
+def test_all_cuts_off_means_whole_video_with_warning():
+    s = make()
+    for i in range(2):
+        s.set_enabled("cuts", i, False)
+    assert s.problems() == []
+    assert any("全体を残します" in w for w in s.warnings())
+    s.approve()
+    assert s.plan_for_build()["cuts"] == []
+
+
+def test_mark_built_only_after_approval():
+    s = make()
+    with pytest.raises(FcpAssistError):
+        s.mark_built()
+    s.approve()
+    s.mark_built()
+    assert s.status == ps.BUILT
+
+
+def test_no_intro_means_error_on_intro_edit():
+    s = ps.PlanState({"schema_version": 1}, 10)
+    with pytest.raises(FcpAssistError):
+        s.set_intro_text("x")
+    with pytest.raises(FcpAssistError):
+        s.set_intro_enabled(False)
