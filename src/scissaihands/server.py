@@ -32,6 +32,8 @@ INSTRUCTIONS = (
     "2. 過去の完成版の FCPXML があれば、analyze_habits で編集の事実 (カットの長さ・スロー・ズーム・"
     "テロップ・導入と締め) を数え、その数字と文面から、利用者の癖を読み取る。"
     "癖は、必ず数字で裏づける (どれだけ使うか、使わないことも癖)。"
+    "読み取った癖は、主張と数字の証拠にして save_style_guide で保存し、集計と照合する。"
+    "プランを作る前に verify_style_guide で、ガイドが今の集計と合うか確かめる。"
     "テロップや導入の見た目は、過去の FCPXML から選ぶ (fcp_list_title_templates)。\n"
     "3. 編集プランを考える。時刻はすべて動画ファイルの先頭からの秒 (理解メモと同じ)。"
     "内容は、粗編集 (cuts)・スロー (slowmo、標準は 50%)・ズーム (zoom)・テロップ (telops)・"
@@ -498,6 +500,62 @@ def analyze_habits(
     """
     try:
         return service.analyze_habits_files(paths, name)
+    except FcpAssistError as exc:
+        raise ToolError(str(exc)) from None
+
+
+@server.tool(
+    name="save_style_guide",
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+    ),
+)
+def save_style_guide(
+    guide: Annotated[
+        dict[str, Any],
+        Field(
+            description=(
+                "癖のスタイルガイド (JSON)。"
+                '{"schema_version": 1, "habits": "癖.habits.json", "guide": "全体の説明", '
+                '"claims": [{"text": "ズームはほとんど使わない", "evidence": [{"path": '
+                '"summary.zoom.share_of_projects", "op": "<=", "value": 0.2}]}]}。'
+                "op は <=, >=, ==, between ([下限, 上限]), approx (tolerance が必須。"
+                "比率の「ほぼ等しい」はこれ), contains (一覧に、その値がある)。"
+                "証拠のない主張は、保存されない。"
+            )
+        ),
+    ],
+    name: Annotated[
+        str | None, Field(default=None, max_length=100, description="保存するファイルの名前。")
+    ] = None,
+) -> dict[str, Any]:
+    """癖の主張を、集計の数字の証拠つきで保存し、集計と照らし合わせる。
+
+    analyze_habits の結果 (summary) を読んで、癖を主張にまとめる。主張は、必ず数字で裏づける
+    (どれだけ使うか。使わないことも癖)。返ってきた results に、合わない主張があれば、直して、
+    保存し直す。言い回しなど、数字では決まらない主張は、集計の文面の例 (samples) と照らして、
+    別の AI が確かめる。
+    """
+    try:
+        return service.save_style_guide_file(guide, name)
+    except FcpAssistError as exc:
+        raise ToolError(str(exc)) from None
+
+
+@server.tool(
+    name="verify_style_guide",
+    annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False),
+)
+def verify_style_guide(
+    path: Annotated[str, Field(max_length=1024, description="保存したスタイルガイドのパス。")],
+) -> dict[str, Any]:
+    """保存したスタイルガイドを、集計と照らし直して、文章と主張ごとの結果を返す。
+
+    プランを作る前に、これで、ガイドが今の集計と合っているか確かめる。合わない主張は、
+    目安に使わない。
+    """
+    try:
+        return service.verify_style_guide_file(path)
     except FcpAssistError as exc:
         raise ToolError(str(exc)) from None
 
