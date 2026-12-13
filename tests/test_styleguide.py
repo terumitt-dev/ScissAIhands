@@ -6,8 +6,8 @@ import json
 
 import pytest
 
+from scissaihands import cli, service
 from scissaihands import server as srv
-from scissaihands import service
 from scissaihands.errors import FcpAssistError
 from scissaihands.fcpxml import styleguide
 
@@ -223,6 +223,34 @@ def test_a_guide_that_no_longer_matches_the_numbers_is_caught_on_verify(projects
     (projects_dir / habits_file).write_text(json.dumps(data), encoding="utf-8")
     checked = service.verify_style_guide_file(saved)
     assert checked["all_ok"] is False and checked["results"][0]["ok"] is False
+
+
+def test_recheck_uses_a_new_report_without_rewriting_the_guide(projects_dir, habits_file, capsys):
+    saved = service.save_style_guide_file(_guide(habits_file, GOOD), "ガイド")["saved_to"]
+    original_guide = (projects_dir / saved).read_bytes()
+    updated = service.analyze_habits_files([RAW], "集計")["saved_to"]
+    assert updated == "集計.habits-2.json"
+
+    cli.main(["verify-style-guide", saved])
+    assert json.loads(capsys.readouterr().out)["all_ok"] is True
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["verify-style-guide", saved, "--habits", str(projects_dir / updated)])
+    assert exc.value.code == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert captured.err == ""
+    assert result["habits"] == updated and result["all_ok"] is False
+    assert result == srv.verify_style_guide(saved, habits_path=updated)
+    assert (projects_dir / saved).read_bytes() == original_guide
+
+
+def test_recheck_rejects_an_override_outside_the_workspace(projects_dir, habits_file):
+    saved = service.save_style_guide_file(_guide(habits_file, GOOD))["saved_to"]
+    (projects_dir.parent / "outside.habits.json").write_bytes(
+        (projects_dir / habits_file).read_bytes()
+    )
+    with pytest.raises(FcpAssistError, match="許可フォルダ"):
+        service.verify_style_guide_file(saved, habits_path="../outside.habits.json")
 
 
 def test_a_claim_without_evidence_is_not_saved_at_all(projects_dir, habits_file):
