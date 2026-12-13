@@ -555,3 +555,79 @@ def test_a_clip_without_a_duration_uses_the_rest_of_its_asset(projects_dir):
     assert skipped == []
     (record,) = facts["slowmo"]
     assert record["kind"] == "fast" and record["speed_percent"] == 150.0 and not record["ramp"]
+
+
+# --- レビュー指摘: 接続ストーリーラインの中のタイトル -------------------------------------------
+
+
+def _add_effect(root: ET.Element) -> None:
+    root.find("resources").append(_xml('<effect id="r9" name="基本のタイトル" uid="u"/>'))
+
+
+def _title_xml(text: str, offset: str, duration: str = "2s") -> str:
+    return (
+        f'<title ref="r9" offset="{offset}" duration="{duration}" name="{text}" start="0s">'
+        f'<text><text-style ref="a">{text}</text-style></text></title>'
+    )
+
+
+def _titles_by_text(facts: dict) -> dict[str, dict]:
+    return {" / ".join(t["lines"]): t for t in facts["titles"]}
+
+
+def test_titles_inside_a_connected_storyline_are_counted_at_their_real_position(projects_dir):
+    def add(root):
+        _add_effect(root)
+        clip = root.find(".//spine/asset-clip")
+        line = ET.SubElement(clip, "spine", {"lane": "1", "offset": "10s"})
+        line.append(_xml(_title_xml("本文👍", "0s")))
+        line.append(_xml(_title_xml("二つ目", "2s")))
+
+    titles = _titles_by_text(_facts_for(projects_dir, add))
+    assert titles["本文👍"]["at_seconds"] == 10.0 and titles["本文👍"]["emoji"] is True
+    assert titles["二つ目"]["at_seconds"] == 12.0 and titles["二つ目"]["chars"] == 3
+
+
+def test_storyline_positions_use_the_first_member_and_the_parents_start(projects_dir):
+    """親が素材の途中 (start 20 秒) から使われ、中の時間が 100 秒から始まるとき。"""
+
+    def add(root):
+        _add_effect(root)
+        clip = root.find(".//spine/asset-clip")
+        clip.set("start", "20s")
+        clip.set("duration", "30s")
+        root.find(".//sequence").set("duration", "30s")
+        line = ET.SubElement(clip, "spine", {"lane": "1", "offset": "25s"})  # 親の 5 秒目
+        line.append(_xml(_title_xml("先頭", "100s")))
+        line.append(_xml(_title_xml("後ろ", "103s")))
+
+    titles = _titles_by_text(_facts_for(projects_dir, add))
+    assert titles["先頭"]["at_seconds"] == 5.0
+    assert titles["後ろ"]["at_seconds"] == 8.0
+
+
+def test_titles_connected_to_a_clip_inside_a_storyline_are_counted(projects_dir):
+    def add(root):
+        _add_effect(root)
+        clip = root.find(".//spine/asset-clip")
+        line = ET.SubElement(clip, "spine", {"lane": "1", "offset": "10s"})
+        inner = _xml(
+            '<asset-clip ref="r2" offset="0s" start="0s" duration="5s" name="inner">'
+            + _title_xml("中のクリップ", "1s")
+            + "</asset-clip>"
+        )
+        line.append(inner)
+
+    titles = _titles_by_text(_facts_for(projects_dir, add))
+    assert titles["中のクリップ"]["at_seconds"] == 11.0
+
+
+def test_storyline_titles_are_classified_by_their_position(projects_dir):
+    def add(root):
+        _add_effect(root)
+        clip = root.find(".//spine/asset-clip")
+        line = ET.SubElement(clip, "spine", {"lane": "1", "offset": "1s"})
+        line.append(_xml(_title_xml("導入のように", "0s")))
+
+    titles = _titles_by_text(_facts_for(projects_dir, add))
+    assert titles["導入のように"]["zone"] == "opening"  # 5 秒より前に始まる

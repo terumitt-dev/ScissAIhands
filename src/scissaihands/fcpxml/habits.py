@@ -117,19 +117,15 @@ def _crop_scales(
 
 def _title_fact(
     title: ET.Element,
-    parent: ET.Element,
+    absolute: Fraction,
     effects: dict[str, str],
     seq: SequenceInfo,
     total: Fraction,
     *,
     in_tail: bool,
 ) -> dict[str, Any]:
-    offset = parse_time(title.get("offset", "0s"))
-    if parent.tag != "spine":  # 重ねたタイトルの offset は、親の start からの相対位置
-        offset = (
-            parse_time(parent.get("offset", "0s")) + offset - parse_time(parent.get("start", "0s"))
-        )
-    at = offset - seq.tc_start
+    """タイトルの事実。absolute は、タイトルの開始 (タイムライン全体で。開始タイムコードを含む)。"""
+    at = absolute - seq.tc_start
     style = title.find("text-style-def/text-style")
     boxes = [
         "".join("".join(run.itertext()) for run in box if run.tag == "text-style").strip()
@@ -158,6 +154,44 @@ def _title_fact(
         "chars": len(text),
         "emoji": any(is_emoji(ch) for ch in text),
     }
+
+
+def _collect_titles(
+    item: ET.Element,
+    item_start: Fraction,
+    out: list[dict[str, Any]],
+    effects: dict[str, str],
+    seq: SequenceInfo,
+    total: Fraction,
+    *,
+    in_tail: bool,
+) -> None:
+    """item の中 (重ねたもの・接続ストーリーラインを含む) のタイトルを、すべて集める。
+
+    item_start は、item の start が、タイムライン全体で何秒に当たるか。重ねたものの offset は、
+    親の start からの相対位置。接続ストーリーラインの中の要素の offset は、ストーリーラインの
+    先頭の要素を基準にした位置。入れ子は、この規則で、順に絶対位置に直す。
+    """
+    origin = parse_time(item.get("start", "0s"))
+    for child in item:
+        if child.tag == "title":
+            absolute = item_start + parse_time(child.get("offset", "0s")) - origin
+            out.append(_title_fact(child, absolute, effects, seq, total, in_tail=in_tail))
+        elif child.tag == "spine":  # 接続ストーリーライン
+            line_start = item_start + parse_time(child.get("offset", "0s")) - origin
+            members = [m for m in child if m.tag != "transition"]
+            base = parse_time(members[0].get("offset", "0s")) if members else Fraction(0)
+            for member in members:
+                member_start = line_start + parse_time(member.get("offset", "0s")) - base
+                if member.tag == "title":
+                    out.append(
+                        _title_fact(member, member_start, effects, seq, total, in_tail=in_tail)
+                    )
+                else:
+                    _collect_titles(member, member_start, out, effects, seq, total, in_tail=in_tail)
+        elif child.tag in _CLIP_TAGS or child.tag in ("video", "gap"):  # 重ねたクリップの中
+            child_start = item_start + parse_time(child.get("offset", "0s")) - origin
+            _collect_titles(child, child_start, out, effects, seq, total, in_tail=in_tail)
 
 
 def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
@@ -224,15 +258,12 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
                     }
                 )
         in_tail = id(item) in tail_ids
+        item_start = parse_time(item.get("offset", "0s"))
         if item.tag == "title":
             facts["titles"].append(
-                _title_fact(item, seq.spine, effects, seq, total, in_tail=in_tail)
+                _title_fact(item, item_start, effects, seq, total, in_tail=in_tail)
             )
-        for child in item:
-            if child.tag == "title":
-                facts["titles"].append(
-                    _title_fact(child, item, effects, seq, total, in_tail=in_tail)
-                )
+        _collect_titles(item, item_start, facts["titles"], effects, seq, total, in_tail=in_tail)
     facts["titles"].sort(key=lambda t: t["at_seconds"])
     for item in reversed(tail):
         facts["tail"].append(
