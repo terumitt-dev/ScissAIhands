@@ -481,3 +481,77 @@ def test_the_service_keeps_the_good_project_of_a_file_that_has_a_broken_one(proj
     result = service.analyze_habits_files(["mixed.fcpxml"])
     assert result["summary"]["projects"] == 1
     assert len(result["skipped"]) == 1 and "1 番目" in result["skipped"][0]
+
+
+# --- レビュー指摘: 速度は、クリップが使っている範囲で判定する ----------------------------------
+
+RAMP_POINTS = [("0s", "0s"), ("5s", "2s"), ("10s", "10s")]  # 0〜5 秒は 40%、5〜10 秒は 160%
+
+
+def _used(points: list[tuple[str, str]], start: str, duration: str) -> ET.Element:
+    inner = "".join(f'<timept time="{t}" value="{v}"/>' for t, v in points)
+    return _xml(
+        f'<asset-clip ref="r1" offset="0s" start="{start}" duration="{duration}">'
+        f"<timeMap>{inner}</timeMap></asset-clip>"
+    )
+
+
+def test_only_the_part_of_the_speed_map_that_the_clip_uses_counts():
+    first_half = habits._speed_info(_used(RAMP_POINTS, "0s", "5s"))  # noqa: SLF001
+    assert first_half == {"speed_percent": 40.0, "ramp": False, "kind": "slow"}
+    second_half = habits._speed_info(_used(RAMP_POINTS, "5s", "5s"))  # noqa: SLF001
+    assert second_half == {"speed_percent": 160.0, "ramp": False, "kind": "fast"}
+
+
+def test_a_clip_that_crosses_the_speed_change_is_a_ramp_with_the_used_sections_only():
+    info = habits._speed_info(_used(RAMP_POINTS, "2s", "6s"))  # noqa: SLF001
+    assert (
+        info["ramp"] is True and info["kind"] == "ramp" and info["segment_speeds"] == [40.0, 160.0]
+    )
+    wide = habits._speed_info(_used([*RAMP_POINTS, ("20s", "12s")], "6s", "3s"))  # noqa: SLF001
+    assert wide["kind"] == "fast" and wide["ramp"] is False  # 6〜9 秒は、5〜10 秒の区間だけ
+
+
+def test_a_clip_outside_the_speed_map_is_not_counted():
+    assert habits._speed_info(_used(RAMP_POINTS, "30s", "5s")) is None  # noqa: SLF001
+
+
+def test_a_trimmed_ramp_is_counted_as_a_fixed_slowmo_in_the_summary(projects_dir):
+    def trim(root):
+        clip = root.find(".//spine/asset-clip")
+        clip.set("start", "0s")
+        clip.set("duration", "150/30s")  # 5 秒だけ使う
+        _retime(root, RAMP_POINTS)
+
+    facts = _facts_for(projects_dir, trim)
+    (record,) = facts["slowmo"]
+    assert record["kind"] == "slow" and record["speed_percent"] == 40.0 and not record["ramp"]
+    summary = habits.summarize([facts])
+    assert summary["slowmo"]["speed_percent"] == [[40.0, 1]]
+    assert summary["slowmo"]["share_of_projects"] == 1.0 and summary["slowmo"]["ramps"] == 0
+
+
+def test_a_broken_speed_map_is_ignored_not_fatal():
+    zero = habits._speed_info(_used([("0s", "0s"), ("0s", "1s")], "0s", "5s"))  # noqa: SLF001
+    backwards = habits._speed_info(_used([("5s", "0s"), ("2s", "1s")], "0s", "5s"))  # noqa: SLF001
+    assert zero is None and backwards is None
+
+
+def test_a_clip_without_a_duration_uses_the_rest_of_its_asset(projects_dir):
+    """長さを書かないクリップは、素材の終わりまで使う。その範囲で速度を判定する。"""
+
+    def trim(root):
+        clip = root.find(".//spine/asset-clip")
+        clip.set("start", "40s")
+        del clip.attrib["duration"]  # 素材 (60 秒) の 40 秒から、終わりまで = 20 秒
+        _retime(
+            root, [("0s", "0s"), ("30s", "15s"), ("60s", "60s")]
+        )  # 0〜30 秒は 50%、30〜60 秒は 150%
+
+    root = ET.parse(projects_dir / RAW).getroot()  # noqa: S314 (テストの自作ファイル)
+    trim(root)
+    root.find(".//sequence").set("duration", "20s")
+    (facts,), skipped = habits.extract_all(root)
+    assert skipped == []
+    (record,) = facts["slowmo"]
+    assert record["kind"] == "fast" and record["speed_percent"] == 150.0 and not record["ramp"]

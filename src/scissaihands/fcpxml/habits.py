@@ -38,10 +38,12 @@ def _seconds(value: Fraction) -> float:
     return round(float(value), 3)
 
 
-def _speed_info(clip: ET.Element) -> dict[str, Any] | None:
-    """クリップの速度。速度変更がなければ None。
+def _speed_info(clip: ET.Element, duration: Fraction | None = None) -> dict[str, Any] | None:
+    """クリップが、実際に使っている範囲の速度。速度変更がなければ None。
 
-    ramp: 途中で速度が変わる (3 点以上の timeMap)。平均は意味を持たないので、区間ごとの速度を持つ。
+    timeMap は素材全体の速度の変化を持つが、クリップが使うのは、その一部 (start から duration
+    の長さ。遅くしたあとの時間で) だけ。使っていない部分の速度変化は、数えない。
+    ramp: 使っている範囲の中で速度が変わる。平均は意味を持たないので、区間ごとの速度を持つ。
     kind: slow (100% 未満) / fast (100% 超) / normal / ramp (途中で速度が変わる)。
     """
     time_map = clip.find("timeMap")
@@ -51,17 +53,35 @@ def _speed_info(clip: ET.Element) -> dict[str, Any] | None:
     if len(points) < 2:
         return None
     pairs = [(parse_time(p.get("time", "0s")), parse_time(p.get("value", "0s"))) for p in points]
-    segments = []
+    if any(t1 <= t0 for (t0, _), (t1, _) in zip(pairs, pairs[1:], strict=False)):
+        return None  # 時間が進まない (壊れた) 点は、数えない
+    length = duration if duration is not None else parse_time(clip.get("duration", "0s"))
+    begin = parse_time(clip.get("start", "0s"))
+    end = begin + length
+    if length <= 0:
+        begin, end = pairs[0][0], pairs[-1][0]  # 長さが分からないときは、全体
+    segments: list[float] = []
     for (t0, v0), (t1, v1) in zip(pairs, pairs[1:], strict=False):
-        if t1 == t0:
-            return None
-        segments.append(round(float((v1 - v0) / (t1 - t0)) * 100, 1))
-    dt = pairs[-1][0] - pairs[0][0]
-    average = round(float((pairs[-1][1] - pairs[0][1]) / dt) * 100, 1) if dt else 0.0
-    ramp = len(segments) > 1 and len({*segments}) > 1
+        if min(t1, end) > max(t0, begin):  # 使っている範囲に、かかる区間だけ
+            segments.append(round(float((v1 - v0) / (t1 - t0)) * 100, 1))
+    if not segments:
+        return None
+
+    def value_at(t: Fraction) -> Fraction:
+        """素材の時間 (点の間は直線でつなぐ)。範囲の外は、端の区間を延ばす。"""
+        for (t0, v0), (t1, v1) in zip(pairs, pairs[1:], strict=False):
+            if t <= t1:
+                return v0 + (t - t0) * (v1 - v0) / (t1 - t0)
+        (t0, v0), (t1, v1) = pairs[-2], pairs[-1]
+        return v1 + (t - t1) * (v1 - v0) / (t1 - t0)
+
+    span = end - begin
+    average = round(float((value_at(end) - value_at(begin)) / span) * 100, 1) if span > 0 else 0.0
+    ramp = len({*segments}) > 1
     if ramp:
         kind = "ramp"  # 平均は意味を持たない (平均が 100% でも、速度変化を使った実績として残す)
     else:
+        average = segments[0]
         kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
     info: dict[str, Any] = {"speed_percent": average, "ramp": ramp, "kind": kind}
     if ramp:
@@ -187,7 +207,7 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
         if item.tag in _CLIP_TAGS:
             duration = item_duration(root, item)
             facts["clip_seconds"].append(_seconds(duration))
-            speed = _speed_info(item) if has_time_remap(item) else None
+            speed = _speed_info(item, duration) if has_time_remap(item) else None
             if speed is not None and speed["kind"] != "normal":
                 facts["slowmo"].append(
                     {**speed, "seconds": _seconds(duration), "at": round(float(offset / total), 3)}
