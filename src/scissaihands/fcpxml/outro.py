@@ -183,6 +183,42 @@ def _remap_resources(
     return mapping, counts
 
 
+# 重ねて付ける要素の種類。マーカーやフィルターなどは、時間の境界を持たないか、別の扱いなので含めない
+_TIMED_TAGS = frozenset(
+    {"video", "title", "asset-clip", "clip", "audio", "gap", "ref-clip", "mc-clip", "sync-clip"}
+)
+
+
+def _snap_children_to_grid(parent: ET.Element, fd: Fraction, grid: int) -> None:
+    """重ねた要素 (ロゴ・テロップなど) の位置と長さを、付ける先のフレームの境界に合わせる。
+
+    FCP は、重ねた要素の offset を、**親の start からの相対位置**で、編集フレームの境界上か
+    調べる (実際の取り込みで確かめた)。元と付ける先のフレームレートが違うと、外れて警告になる。
+    開始と終わりを、それぞれ親の start からの位置で、最も近いフレームにして、長さはその差にする
+    (隣り合う要素の境目が、重なったり空いたりしない)。入れ子の要素にも、同じことを行う。
+    start は、素材やテンプレートの中の時間なので、そのままにする。
+    """
+    origin = parse_time(parent.get("start", "0s"))
+    for element in parent:
+        if element.tag not in _TIMED_TAGS:
+            continue
+        offset, duration = element.get("offset"), element.get("duration")
+        if offset is not None:
+            begin = parse_time(offset)
+            first = round((begin - origin) / fd) * fd
+            if duration is not None:
+                last = round((begin + parse_time(duration) - origin) / fd) * fd
+                if last <= first:
+                    last = first + fd  # 長さを 0 にしない
+                element.set("duration", format_time_on_grid(last - first, grid))
+            element.set("offset", format_time_on_grid(origin + first, grid))
+        elif duration is not None:
+            element.set(
+                "duration", format_time_on_grid(max(1, round(parse_time(duration) / fd)) * fd, grid)
+            )
+        _snap_children_to_grid(element, fd, grid)
+
+
 def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -> dict[str, Any]:
     """root の spine の最後に、締めを付ける。root は呼び出し側が読み込んだ複製。"""
     target = version_tuple(root.get("version", ""))
@@ -228,6 +264,7 @@ def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -
             last = first + fd
         item.set("offset", format_time_on_grid(start + first, grid))
         item.set("duration", format_time_on_grid(last - first, grid))
+        _snap_children_to_grid(item, fd, grid)  # item の子 (重ねた要素)
         make_style_ids_unique(item, taken, placed_styles)
         item.tail = inner if number < len(tail.items) - 1 else last_tail  # 整形のための空白
         seq.spine.append(item)
@@ -250,9 +287,9 @@ def append_tail(root: ET.Element, tail: Tail, project_name: str | None = None) -
         tail.frame_duration != fd
     ):
         notes.append(
-            "締めの元と付ける先のフレームレートが違います。背景などの長さと位置は付ける先の"
-            "フレームに合わせましたが、重ねたロゴやテロップの時刻は元のままです。"
-            "FCP で取り込んで、確認してください。"
+            "締めの元と付ける先のフレームレートが違います。長さと位置は、付ける先のフレームに"
+            "合わせました (重ねたロゴやテロップは、最も近いフレームに寄せたので、最大で半フレーム"
+            "ずれます)。"
         )
     return {
         "items": len(tail.items),
