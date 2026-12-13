@@ -1214,29 +1214,34 @@ STYLE_STEM = "style"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 
 
-def _read_json_in_root(path: str, root_dir: Path, what: str, hint: str) -> Any:
+def _read_json_in_root(path: str, root_dir: Path, what: str, hint: str) -> tuple[Path, Any]:
     """許可フォルダの中の JSON を、安全に読む (NaN などは断る。大きすぎるものも断る)。"""
     file_path = resolve_inside(path, root_dir)
+    if not file_path.is_relative_to(root_dir):
+        raise FcpAssistError(f"{what}は許可フォルダ内のファイルを指定してください。", hint=hint)
     if not file_path.is_file() or file_path.suffix.lower() != ".json":
         raise FcpAssistError(f"{what}は .json ファイルを指定してください。", hint=hint)
     if file_path.stat().st_size > MAX_JSON_BYTES:
         raise FcpAssistError(f"{what}のファイルが大きすぎます (上限 8 MiB)。")
     try:
-        return json.loads(file_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        data = json.loads(file_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     except (ValueError, UnicodeDecodeError):
         raise FcpAssistError(f"{what}を JSON として読めません。", hint=hint) from None
+    return file_path, data
 
 
-def _verify_against_habits(guide: styleguide.StyleGuide, root_dir: Path) -> list[dict[str, Any]]:
-    habits_data = _read_json_in_root(
-        guide.habits,
+def _verify_against_habits(
+    guide: styleguide.StyleGuide, root_dir: Path, habits_path: str | None = None
+) -> tuple[str, list[dict[str, Any]]]:
+    file_path, habits_data = _read_json_in_root(
+        guide.habits if habits_path is None else habits_path,
         root_dir,
         "癖の集計",
         "habits には、analyze_habits の saved_to (保存された名前) と同じ名前を書きます。",
     )
     if not isinstance(habits_data, dict):
         raise FcpAssistError("癖の集計の形式が不正です。")
-    return styleguide.verify(guide, habits_data)
+    return file_path.relative_to(root_dir).as_posix(), styleguide.verify(guide, habits_data)
 
 
 def _summary_of(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1252,7 +1257,8 @@ def save_style_guide_file(data: dict[str, Any], name: str | None = None) -> dict
     """
     parsed = styleguide.parse_style_guide(data)
     root_dir = allowed_root()
-    summary = _summary_of(_verify_against_habits(parsed, root_dir))
+    _, results = _verify_against_habits(parsed, root_dir)
+    summary = _summary_of(results)
     stem = re.sub(r"[^\w\-]+", "_", name or STYLE_STEM, flags=re.UNICODE).strip("._") or STYLE_STEM
     body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     names = [f"{stem}.{STYLE_STEM}.json"] + [f"{stem}.{STYLE_STEM}-{n}.json" for n in range(2, 100)]
@@ -1273,15 +1279,16 @@ def save_style_guide_file(data: dict[str, Any], name: str | None = None) -> dict
     )
 
 
-def verify_style_guide_file(path: str) -> dict[str, Any]:
+def verify_style_guide_file(path: str, *, habits_path: str | None = None) -> dict[str, Any]:
     """保存したスタイルガイドを、集計と照らし直す。ガイドの文章と、主張ごとの結果を返す。"""
     root_dir = allowed_root()
-    data = _read_json_in_root(
+    _, data = _read_json_in_root(
         path, root_dir, "スタイルガイド", "save_style_guide で保存したファイルを指定します。"
     )
     parsed = styleguide.parse_style_guide(data)
+    checked_habits, results = _verify_against_habits(parsed, root_dir, habits_path)
     return {
         "guide": parsed.guide,
-        "habits": parsed.habits,
-        **_summary_of(_verify_against_habits(parsed, root_dir)),
+        "habits": parsed.habits if habits_path is None else checked_habits,
+        **_summary_of(results),
     }

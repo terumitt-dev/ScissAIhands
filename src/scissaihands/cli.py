@@ -64,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     habit.add_argument("paths", nargs="+", help="過去の完成版の FCPXML。")
     habit.add_argument("--name", default=None, help="保存するファイルの名前。")
 
+    verify = sub.add_parser("verify-style-guide", help="保存したスタイルガイドを集計と照合する。")
+    verify.add_argument("path", help="保存したスタイルガイド (.style.json)。")
+    verify.add_argument("--habits", help="再集計した JSON。省略時はガイドの集計を使う。")
+
     understand = sub.add_parser("understand", help="動画を調べて、理解メモを作る。")
     understand.add_argument("path", help="動画ファイルのパス。")
     understand.add_argument("--no-speech", action="store_true", help="声の文字起こしをしない。")
@@ -95,8 +99,13 @@ def _run_habits(args: argparse.Namespace) -> dict[str, Any]:
     return service.analyze_habits_files(args.paths, args.name)
 
 
+def _run_verify_style_guide(args: argparse.Namespace) -> dict[str, Any]:
+    return service.verify_style_guide_file(args.path, habits_path=args.habits)
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "habits": _run_habits,
+    "verify-style-guide": _run_verify_style_guide,
     "understand": _run_understand,
     "build": _run_build,
 }
@@ -133,6 +142,8 @@ def main(argv: list[str] | None = None) -> None:
         print(str(exc), file=sys.stderr)
         sys.exit(EXIT_ERROR)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.command == "verify-style-guide" and not result["all_ok"]:
+        sys.exit(EXIT_ERROR)
 
 
 if __name__ == "__main__":

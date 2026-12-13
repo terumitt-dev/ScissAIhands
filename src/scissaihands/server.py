@@ -548,6 +548,10 @@ def save_style_guide(
 )
 def verify_style_guide(
     path: Annotated[str, Field(max_length=1024, description="保存したスタイルガイドのパス。")],
+    habits_path: Annotated[
+        str | None,
+        Field(max_length=1024, description="再集計した JSON のパス。省略時はガイドの集計を使う。"),
+    ] = None,
 ) -> dict[str, Any]:
     """保存したスタイルガイドを、集計と照らし直して、文章と主張ごとの結果を返す。
 
@@ -555,7 +559,7 @@ def verify_style_guide(
     目安に使わない。
     """
     try:
-        return service.verify_style_guide_file(path)
+        return service.verify_style_guide_file(path, habits_path=habits_path)
     except FcpAssistError as exc:
         raise ToolError(str(exc)) from None
 
