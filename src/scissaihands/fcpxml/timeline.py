@@ -49,35 +49,45 @@ def _formats(root: ET.Element) -> dict[str, ET.Element]:
     return {f.get("id", ""): f for f in resources.findall("format")}
 
 
+def _sequence_for(project: ET.Element, formats: dict[str, ET.Element]) -> SequenceInfo | None:
+    """1 つのプロジェクトのシーケンス。シーケンスや spine が無ければ None。読めなければ例外。"""
+    sequence = project.find("sequence")
+    if sequence is None:
+        return None
+    spine = sequence.find("spine")
+    if spine is None:
+        return None
+    fmt = formats.get(sequence.get("format", ""))
+    frame_text = fmt.get("frameDuration") if fmt is not None else None
+    if not frame_text:
+        raise FcpAssistError(
+            f"プロジェクト「{project.get('name', '')}」のフレーム長が分かりません。",
+            hint="フォーマット (format の frameDuration) が書かれた FCPXML が必要です。",
+        )
+    return SequenceInfo(
+        project_name=project.get("name", ""),
+        element=sequence,
+        spine=spine,
+        frame_duration=parse_time(frame_text),
+        timebase=raw_denominator(frame_text) or parse_time(frame_text).denominator,
+        tc_start=parse_time(sequence.get("tcStart", "0s")),
+        duration=parse_time(sequence.get("duration", "0s")),
+    )
+
+
+def sequence_for(root: ET.Element, project: ET.Element) -> SequenceInfo | None:
+    """root の中の 1 つのプロジェクト (project 要素) のシーケンス。"""
+    return _sequence_for(project, _formats(root))
+
+
 def list_sequences(root: ET.Element) -> list[SequenceInfo]:
     """全プロジェクトのシーケンスを返す。"""
     formats = _formats(root)
     result: list[SequenceInfo] = []
     for project in root.iter("project"):
-        sequence = project.find("sequence")
-        if sequence is None:
-            continue
-        spine = sequence.find("spine")
-        if spine is None:
-            continue
-        fmt = formats.get(sequence.get("format", ""))
-        frame_text = fmt.get("frameDuration") if fmt is not None else None
-        if not frame_text:
-            raise FcpAssistError(
-                f"プロジェクト「{project.get('name', '')}」のフレーム長が分かりません。",
-                hint="フォーマット (format の frameDuration) が書かれた FCPXML が必要です。",
-            )
-        result.append(
-            SequenceInfo(
-                project_name=project.get("name", ""),
-                element=sequence,
-                spine=spine,
-                frame_duration=parse_time(frame_text),
-                timebase=raw_denominator(frame_text) or parse_time(frame_text).denominator,
-                tc_start=parse_time(sequence.get("tcStart", "0s")),
-                duration=parse_time(sequence.get("duration", "0s")),
-            )
-        )
+        info = _sequence_for(project, formats)
+        if info is not None:
+            result.append(info)
     return result
 
 

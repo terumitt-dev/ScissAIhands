@@ -20,7 +20,7 @@ from typing import Any
 from ..errors import FcpAssistError
 from .profile import distribution
 from .timecode import parse_time
-from .timeline import SequenceInfo, has_time_remap, item_duration, list_sequences
+from .timeline import SequenceInfo, has_time_remap, item_duration, sequence_for
 from .titles import color_hex, is_emoji, position_value
 from .zoom import frame_size
 
@@ -42,7 +42,7 @@ def _speed_info(clip: ET.Element) -> dict[str, Any] | None:
     """クリップの速度。速度変更がなければ None。
 
     ramp: 途中で速度が変わる (3 点以上の timeMap)。平均は意味を持たないので、区間ごとの速度を持つ。
-    kind: slow (100% 未満) / fast (100% 超) / normal。
+    kind: slow (100% 未満) / fast (100% 超) / normal / ramp (途中で速度が変わる)。
     """
     time_map = clip.find("timeMap")
     if time_map is None:
@@ -59,7 +59,10 @@ def _speed_info(clip: ET.Element) -> dict[str, Any] | None:
     dt = pairs[-1][0] - pairs[0][0]
     average = round(float((pairs[-1][1] - pairs[0][1]) / dt) * 100, 1) if dt else 0.0
     ramp = len(segments) > 1 and len({*segments}) > 1
-    kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
+    if ramp:
+        kind = "ramp"  # 平均は意味を持たない (平均が 100% でも、速度変化を使った実績として残す)
+    else:
+        kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
     info: dict[str, Any] = {"speed_percent": average, "ramp": ramp, "kind": kind}
     if ramp:
         info["segment_speeds"] = segments
@@ -226,14 +229,16 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
 def extract_all(root: ET.Element) -> tuple[list[dict[str, Any]], list[str]]:
     """ファイルの中の、すべてのプロジェクトの事実と、数えられなかったものの理由。
 
-    長さ 0 のプロジェクトは、黙って数えない。1 つのプロジェクトの失敗で、全体を止めない。
+    長さ 0 のプロジェクトは、黙って数えない。シーケンスの読み取りも含めて、プロジェクトごとに
+    失敗を受け止める (1 つの失敗で、ほかのプロジェクトを止めない)。
     """
     facts: list[dict[str, Any]] = []
     skipped: list[str] = []
-    for number, seq in enumerate(list_sequences(root), start=1):
-        if seq.duration <= 0:
-            continue
+    for number, project in enumerate(root.iter("project"), start=1):
         try:
+            seq = sequence_for(root, project)
+            if seq is None or seq.duration <= 0:
+                continue
             facts.append(extract_facts(root, seq))
         except (FcpAssistError, ValueError, ZeroDivisionError) as exc:
             reason = exc.message if isinstance(exc, FcpAssistError) else "値の形式が不正です"
@@ -256,7 +261,7 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
     clips = [Fraction(str(v)) for p in projects for v in p["clip_seconds"]]
     all_speed = [s for p in projects for s in p["slowmo"]]
     # スローの頻度・速度・長さは、一定の速度のスローだけで数える (ランプの平均や早送りは混ぜない)
-    slow = [s for s in all_speed if s["kind"] == "slow" and not s["ramp"]]
+    slow = [s for s in all_speed if s["kind"] == "slow"]
     zooms = [z for p in projects for z in p["zooms"]]
     titles = [t for p in projects for t in p["titles"]]
     opening = [t for t in titles if t["zone"] == "opening"]
@@ -285,13 +290,11 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
             "transitions_per_minute": _rate(sum(p["transitions"] for p in projects), minutes),
         },
         "slowmo": {
-            "share_of_projects": share(
-                lambda p: any(x["kind"] == "slow" and not x["ramp"] for x in p["slowmo"])
-            ),
+            "share_of_projects": share(lambda p: any(x["kind"] == "slow" for x in p["slowmo"])),
             "per_minute": _rate(len(slow), minutes),
             "speed_percent": usage(slow, "speed_percent"),
             "seconds": distribution([Fraction(str(s["seconds"])) for s in slow]),
-            "ramps": sum(1 for s in all_speed if s["ramp"]),
+            "ramps": sum(1 for s in all_speed if s["kind"] == "ramp"),
             "fast_forward": sum(1 for s in all_speed if s["kind"] == "fast"),
         },
         "zoom": {

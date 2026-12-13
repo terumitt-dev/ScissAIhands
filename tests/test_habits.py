@@ -113,7 +113,7 @@ def test_speed_ramps_are_flagged_and_keep_the_speed_of_each_section():
     info = habits._speed_info(  # noqa: SLF001
         _clip([("0s", "0s"), ("2s", "1s"), ("10s", "8s")])
     )
-    assert info["ramp"] is True and info["kind"] == "slow"
+    assert info["ramp"] is True and info["kind"] == "ramp"
     assert info["segment_speeds"] == [50.0, 87.5]  # 区間ごとの速度。平均 (80%) だけではない
 
 
@@ -444,3 +444,40 @@ def test_text_and_emoji_are_counted_over_every_text_box(projects_dir):
     )
     summary = habits.summarize([_facts(projects_dir, name)])
     assert summary["telops"]["emoji_share"] == 1.0
+
+
+def test_a_ramp_whose_average_is_exactly_normal_speed_is_still_recorded(projects_dir):
+    """平均が 100% でも、速度変化を使った実績と、区間ごとの速度を残す。"""
+    facts = _facts_for(
+        projects_dir, lambda r: _retime(r, [("0s", "0s"), ("5s", "2s"), ("10s", "10s")])
+    )
+    (record,) = facts["slowmo"]
+    assert record["kind"] == "ramp" and record["segment_speeds"] == [40.0, 160.0]
+    assert facts["speed_ramps"] == 1
+    summary = habits.summarize([facts])
+    assert summary["slowmo"]["ramps"] == 1 and summary["slowmo"]["speed_percent"] == []
+
+
+def test_a_project_with_an_unreadable_sequence_does_not_hide_the_good_ones(projects_dir):
+    """同じファイルの中の、読めない長さのプロジェクトだけを飛ばし、ほかは数える。"""
+    root = ET.parse(projects_dir / RAW).getroot()  # noqa: S314 (テストの自作ファイル)
+    good = root.find(".//project")
+    broken = ET.fromstring(ET.tostring(good))  # noqa: S314
+    broken.set("name", "broken")
+    broken.find("sequence").set("duration", "broken")
+    root.find(".//event").append(broken)
+    facts, skipped = habits.extract_all(root)
+    assert len(facts) == 1 and len(skipped) == 1 and skipped[0].startswith("プロジェクト 2")
+
+
+def test_the_service_keeps_the_good_project_of_a_file_that_has_a_broken_one(projects_dir):
+    root = ET.parse(projects_dir / RAW).getroot()  # noqa: S314 (テストの自作ファイル)
+    broken = ET.fromstring(ET.tostring(root.find(".//project")))  # noqa: S314
+    broken.find("sequence").set("duration", "broken")
+    root.find(".//event").append(broken)
+    ET.ElementTree(root).write(
+        projects_dir / "mixed.fcpxml", encoding="utf-8", xml_declaration=True
+    )
+    result = service.analyze_habits_files(["mixed.fcpxml"])
+    assert result["summary"]["projects"] == 1
+    assert len(result["skipped"]) == 1 and "1 番目" in result["skipped"][0]
