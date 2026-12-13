@@ -94,6 +94,7 @@ MCP を使わずに、コマンドからも呼べます。読み書きできる�
 (`FCP_PROJECTS_DIR` と `FCP_MEDIA_DIRS`) で決まります。
 
 ```sh
+scissaihands habits 過去1.fcpxml 過去2.fcpxml   # 過去の完成版から、編集の事実を数える (癖の学習の材料)
 scissaihands understand game.mp4   # 動画を調べて、理解メモ (JSON) を出す。game.notes.json も保存する
 scissaihands understand game.mp4 --no-speech --no-save --start 10 --duration 60
 scissaihands build 素材.fcpxml 試合.plan.json --templates 過去.fcpxml   # プランを適用して下書きを作る (--dry-run で確認だけ)
@@ -145,6 +146,7 @@ scissaihands mcp                   # MCP サーバを起動する (オプショ�
 | `fcp_list_title_templates` | 過去の FCPXML のタイトルを、テンプレート (種類・フォント・色・位置・長さ・動きの有無) の一覧で返す。見た目と動きが完全に同じもの (文字・長さ・場所だけが違うもの) だけを 1 つにまとめる。変更はしない |
 | `fcp_add_titles` | 過去のタイトルを複製し、**文字と時間だけ**差し替えたテロップを付けて、新しい FCPXML (`<元の名前>.titled.fcpxml`) として保存する。見た目は、テンプレートのまま引き継ぐ。付ける先と同じ版 (または新しい版) の FCPXML から取ったテンプレートだけ使える |
 | `understand_video` | 動画を一通り調べて「理解メモ」にまとめる。音のピーク・動きの大きい区間・場面の変わり目・声の文字・撮影日時。`FCP_PROJECTS_DIR` の直下に新しい `<動画名>.notes.json` として保存する (既存は上書きしない)。AI に渡るのは文字と数値だけで、動画や音声は渡らない。声の文字起こしは補助コマンドが無ければ「使えない」と書いて、ほかを続ける |
+| `analyze_habits` | 過去の完成版の FCPXML から、編集の事実 (カットの長さ・スロー・ズーム・テロップの数と長さと文面と見た目・導入と締めの形) を数えて、`FCP_PROJECTS_DIR` の直下に新しい `.habits.json` として保存する。癖の解釈は行わない (AI が数字と文面から読み取り、別の AI が検証する)。元のファイルは変更しない |
 | `save_plan` | 編集プラン (粗編集・スロー・テロップ) を検査して、`FCP_PROJECTS_DIR` の直下に新しい `<名前>.plan.json` として保存する。日本語の一覧 (description) を返すので、**利用者に見せて承認をもらう**。時刻はすべて動画ファイルの先頭からの秒 |
 | `build_from_plan` | 承認されたプランを、素材のプロジェクトに適用して、下書きの FCPXML を新しく作る (粗編集 → スロー → テロップの順)。粗編集やスローで時間が動いても、テロップは指定した動画の秒の場面に付く。`dry_run` で確認だけもできる。元のファイルは変更しない |
 | `push_to_fcp` | FCPXML (`.fcpxml` / `.fcpxmld`) を、起動中の FCP に取り込ませる (Mac 専用)。FCP が起動していなければ起動する。ファイルは変更しない。**既定では公開しない** (`--enable-push` か、環境変数 `FCP_ENABLE_PUSH=1` で有効) |

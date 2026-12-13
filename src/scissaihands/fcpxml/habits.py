@@ -1,0 +1,302 @@
+"""過去の完成版から、編集の「事実」を数える (癖の学習の、最初の段階)。
+
+数える仕事は正確さが大事なので、AI ではなくコードで行う。結果は、AI が癖を読み取って
+スタイルガイドにまとめ、別の AI が事実と照らして検証するための材料になる。
+
+- extract_facts: 1 つのプロジェクトの事実 (クリップの長さ、スロー、ズーム、タイトル、締めの形)
+- summarize: 複数のプロジェクトの事実を、全体の傾向 (頻度・分布・よく使う見た目) にまとめる
+
+プロジェクト名やファイル名、素材の名前は入れない。タイトルの文字は、言い回しの癖を読むための
+材料として、そのまま入れる (利用者自身の編集の文字)。
+"""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET  # noqa: S405
+from collections import Counter
+from fractions import Fraction
+from typing import Any
+
+from ..errors import FcpAssistError
+from .profile import distribution
+from .timecode import parse_time
+from .timeline import SequenceInfo, has_time_remap, item_duration, list_sequences
+from .titles import color_hex, is_emoji, position_value, title_text
+from .zoom import frame_size
+
+SCHEMA_VERSION = 1
+MAX_TITLE_SAMPLES = 80
+MAX_SAMPLE_CHARS = 60
+# 本編のクリップとして数える要素 (背景の generator や空白は、含めない)
+_CLIP_TAGS = frozenset({"asset-clip", "clip", "ref-clip", "mc-clip", "sync-clip"})
+OPENING_SECONDS = 5.0  # この秒数までに始まるタイトルを「冒頭のタイトル」と呼ぶ
+
+
+def _seconds(value: Fraction) -> float:
+    return round(float(value), 3)
+
+
+def _speed_percent(clip: ET.Element) -> tuple[float | None, bool]:
+    """クリップの速度 (%) と、途中で速度が変わる (ランプ) か。速度変更がなければ (None, False)。"""
+    time_map = clip.find("timeMap")
+    if time_map is None:
+        return None, False
+    points = time_map.findall("timept")
+    if len(points) < 2:
+        return None, False
+    first, last = points[0], points[-1]
+    dt = parse_time(last.get("time", "0s")) - parse_time(first.get("time", "0s"))
+    dv = parse_time(last.get("value", "0s")) - parse_time(first.get("value", "0s"))
+    if dt == 0:
+        return None, False
+    return round(float(dv / dt) * 100, 1), len(points) > 2
+
+
+def _crop_scales(
+    root: ET.Element, clip: ET.Element, seq: SequenceInfo
+) -> tuple[float, float] | None:
+    """切り抜き (パン) の、開始と終わりの倍率。1 = 画面全体。"""
+    crop = clip.find("adjust-crop")
+    if crop is None or crop.get("mode") != "pan":
+        return None
+    rects = crop.findall("pan-rect")
+    if len(rects) != 2:
+        return None
+    try:
+        width, _ = frame_size(root, clip, seq)
+    except FcpAssistError:
+        return None
+    scales = []
+    for rect in rects:
+        visible = width - Fraction(rect.get("left", "0")) - Fraction(rect.get("right", "0"))
+        if visible <= 0:
+            return None
+        scales.append(round(float(width / visible), 3))
+    return scales[0], scales[1]
+
+
+def _title_fact(
+    title: ET.Element,
+    parent: ET.Element,
+    effects: dict[str, str],
+    seq: SequenceInfo,
+    total: Fraction,
+    *,
+    in_tail: bool,
+) -> dict[str, Any]:
+    offset = parse_time(title.get("offset", "0s"))
+    if parent.tag != "spine":  # 重ねたタイトルの offset は、親の start からの相対位置
+        offset = (
+            parse_time(parent.get("offset", "0s")) + offset - parse_time(parent.get("start", "0s"))
+        )
+    at = offset - seq.tc_start
+    style = title.find("text-style-def/text-style")
+    boxes = [
+        "".join("".join(run.itertext()) for run in box if run.tag == "text-style").strip()
+        for box in title.findall("text")
+    ]
+    text = title_text(title)
+    # 区分: 締めの中 (毎回同じ定型) / 冒頭 (導入) / それ以外 (テロップ)
+    if in_tail:
+        zone = "closing"
+    elif at < Fraction(str(OPENING_SECONDS)):
+        zone = "opening"
+    else:
+        zone = "telop"
+    return {
+        "zone": zone,
+        "at_seconds": _seconds(at),
+        "at": round(float(at / total), 3) if total > 0 else 0.0,
+        "seconds": _seconds(parse_time(title.get("duration", "0s"))),
+        "effect": effects.get(title.get("ref", ""), ""),
+        "font": style.get("font") if style is not None else None,
+        "font_size": style.get("fontSize") if style is not None else None,
+        "color": color_hex(style.get("fontColor")) if style is not None else None,
+        "position": position_value(title),
+        "lane": title.get("lane"),
+        "lines": boxes,
+        "chars": len(text),
+        "emoji": any(is_emoji(ch) for ch in text),
+    }
+
+
+def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
+    """1 つのプロジェクト (seq) の事実を数える。root と元のファイルは変更しない。"""
+    total = seq.duration
+    if total <= 0:
+        raise FcpAssistError(
+            "長さが 0 のプロジェクトです。", hint="クリップが並んだ完成版を指定してください。"
+        )
+    resources = root.find("resources")
+    effects = {
+        e.get("id", ""): e.get("name", "")
+        for e in (resources.findall("effect") if resources is not None else [])
+    }
+    facts: dict[str, Any] = {
+        "duration_seconds": _seconds(total),
+        "frame_rate": round(float(1 / seq.frame_duration), 3),
+        "clip_seconds": [],
+        "gaps": 0,
+        "transitions": 0,
+        "slowmo": [],
+        "speed_ramps": 0,
+        "zooms": [],
+        "titles": [],
+        "tail": [],
+    }
+    items = list(seq.spine)
+    # 締め: 末尾の、背景・空白・タイトルの並び (先に決めて、その中のタイトルを区別する)
+    tail: list[ET.Element] = []
+    for item in reversed([i for i in items if i.tag != "transition"]):
+        if item.tag in ("video", "gap", "title"):
+            tail.append(item)
+        else:
+            break
+    tail_ids = {id(t) for t in tail}
+    for item in items:
+        if item.tag == "transition":
+            facts["transitions"] += 1
+            continue
+        if item.tag == "gap":
+            facts["gaps"] += 1
+        offset = parse_time(item.get("offset", "0s")) - seq.tc_start
+        if item.tag in _CLIP_TAGS:
+            duration = item_duration(root, item)
+            facts["clip_seconds"].append(_seconds(duration))
+            speed, ramp = _speed_percent(item)
+            if speed is not None and has_time_remap(item):
+                facts["slowmo"].append(
+                    {
+                        "speed_percent": speed,
+                        "seconds": _seconds(duration),
+                        "at": round(float(offset / total), 3),
+                    }
+                )
+            facts["speed_ramps"] += int(ramp)
+            scales = _crop_scales(root, item, seq)
+            if scales is not None:
+                facts["zooms"].append(
+                    {
+                        "scale_start": scales[0],
+                        "scale_end": scales[1],
+                        "seconds": _seconds(duration),
+                        "at": round(float(offset / total), 3),
+                    }
+                )
+        in_tail = id(item) in tail_ids
+        if item.tag == "title":
+            facts["titles"].append(
+                _title_fact(item, seq.spine, effects, seq, total, in_tail=in_tail)
+            )
+        for child in item:
+            if child.tag == "title":
+                facts["titles"].append(
+                    _title_fact(child, item, effects, seq, total, in_tail=in_tail)
+                )
+    facts["titles"].sort(key=lambda t: t["at_seconds"])
+    for item in reversed(tail):
+        facts["tail"].append(
+            {
+                "kind": item.tag,
+                "effect": effects.get(item.get("ref", ""), ""),
+                "seconds": _seconds(item_duration(root, item)),
+                "overlays": sum(1 for c in item if c.tag in ("video", "title", "asset-clip")),
+            }
+        )
+    return facts
+
+
+def extract_all(root: ET.Element) -> list[dict[str, Any]]:
+    """ファイルの中の、すべてのプロジェクトの事実。長さ 0 のものは、数えない。"""
+    return [extract_facts(root, seq) for seq in list_sequences(root) if seq.duration > 0]
+
+
+def _rate(count: int, minutes: float) -> float:
+    return round(count / minutes, 2) if minutes > 0 else 0.0
+
+
+def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
+    """複数のプロジェクトの事実を、全体の傾向にまとめる。"""
+    if not projects:
+        raise FcpAssistError(
+            "集計するプロジェクトがありません。", hint="完成版の FCPXML を指定してください。"
+        )
+    total = sum(p["duration_seconds"] for p in projects)
+    minutes = total / 60
+    clips = [Fraction(str(v)) for p in projects for v in p["clip_seconds"]]
+    slow = [s for p in projects for s in p["slowmo"]]
+    zooms = [z for p in projects for z in p["zooms"]]
+    titles = [t for p in projects for t in p["titles"]]
+    opening = [t for t in titles if t["zone"] == "opening"]
+    telops = [t for t in titles if t["zone"] == "telop"]
+    texts = [t for t in telops if t["chars"]]
+    n = len(projects)
+
+    def share(check: Any) -> float:
+        return round(sum(1 for p in projects if check(p)) / n, 2)
+
+    def usage(rows: list[dict[str, Any]], key: str) -> list[list[Any]]:
+        return [[k, c] for k, c in Counter(r[key] for r in rows if r.get(key)).most_common(12)]
+
+    tails = Counter(
+        tuple((t["kind"], t["effect"]) for t in p["tail"]) for p in projects if p["tail"]
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "projects": n,
+        "total_minutes": round(minutes, 2),
+        "duration_seconds": distribution([Fraction(str(p["duration_seconds"])) for p in projects]),
+        "cuts": {
+            "per_minute": _rate(len(clips), minutes),
+            "length_seconds": distribution(clips),
+            "gaps_per_minute": _rate(sum(p["gaps"] for p in projects), minutes),
+            "transitions_per_minute": _rate(sum(p["transitions"] for p in projects), minutes),
+        },
+        "slowmo": {
+            "share_of_projects": share(lambda p: bool(p["slowmo"])),
+            "per_minute": _rate(len(slow), minutes),
+            "speed_percent": usage(slow, "speed_percent"),
+            "seconds": distribution([Fraction(str(s["seconds"])) for s in slow]),
+            "ramps": sum(p["speed_ramps"] for p in projects),
+        },
+        "zoom": {
+            "share_of_projects": share(lambda p: bool(p["zooms"])),
+            "per_minute": _rate(len(zooms), minutes),
+            "scale_end": distribution([Fraction(str(z["scale_end"])) for z in zooms]),
+            "seconds": distribution([Fraction(str(z["seconds"])) for z in zooms]),
+        },
+        "telops": {
+            "per_minute": _rate(len(telops), minutes),
+            "seconds": distribution([Fraction(str(t["seconds"])) for t in telops]),
+            "chars": distribution([Fraction(t["chars"]) for t in texts]),
+            "emoji_share": round(sum(t["emoji"] for t in texts) / len(texts), 2) if texts else 0.0,
+            "effects": usage(telops, "effect"),
+            "fonts": usage(telops, "font"),
+            "colors": usage(telops, "color"),
+            "lanes": usage(telops, "lane"),
+            "samples": [
+                {
+                    "text": " / ".join(t["lines"])[:MAX_SAMPLE_CHARS],
+                    "seconds": t["seconds"],
+                    "effect": t["effect"],
+                }
+                for t in texts[:MAX_TITLE_SAMPLES]
+            ],
+        },
+        "opening": {
+            "share_of_projects": share(lambda p: any(t["zone"] == "opening" for t in p["titles"])),
+            "seconds": distribution([Fraction(str(t["seconds"])) for t in opening]),
+            "effects": usage(opening, "effect"),
+            "samples": [
+                {"lines": [x[:MAX_SAMPLE_CHARS] for x in t["lines"]], "effect": t["effect"]}
+                for t in opening[:MAX_TITLE_SAMPLES]
+            ],
+        },
+        "closing": {
+            "share_of_projects": round(len(tails) and sum(tails.values()) / n, 2),
+            "shapes": [[list(map(list, shape)), c] for shape, c in tails.most_common(5)],
+            "seconds": distribution(
+                [Fraction(str(sum(t["seconds"] for t in p["tail"]))) for p in projects if p["tail"]]
+            ),
+        },
+    }

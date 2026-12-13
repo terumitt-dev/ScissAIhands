@@ -62,7 +62,7 @@ def validate_region(region: Region, where: str) -> None:
         )
 
 
-def _frame_size(root: ET.Element, clip: ET.Element, seq: SequenceInfo) -> tuple[Fraction, Fraction]:
+def frame_size(root: ET.Element, clip: ET.Element, seq: SequenceInfo) -> tuple[Fraction, Fraction]:
     """切り抜きの単位 (ピクセル) の元になる、クリップの画面の大きさ。"""
     resources = root.find("resources")
     formats = {
@@ -235,7 +235,7 @@ def _apply_one(
                 f"{number} 件目: 範囲がトランジションにかかっています (未対応)。",
                 hint="トランジションの重なりを避けた範囲を指定してください。",
             )
-    width, height = _frame_size(root, clip, seq)
+    width, height = frame_size(root, clip, seq)
     start_rect = crop_insets(spec.start_from, width, height)
     end_rect = crop_insets(spec.to, width, height)
 

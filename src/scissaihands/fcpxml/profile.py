@@ -96,7 +96,7 @@ def collect_stats(root: ET.Element, project_name: str | None = None) -> ProjectS
     return stats
 
 
-def _percentile(sorted_values: list[float], q: float) -> float:
+def percentile(sorted_values: list[float], q: float) -> float:
     """線形補間のパーセンタイル (q は 0〜1)。"""
     if len(sorted_values) == 1:
         return sorted_values[0]
@@ -106,18 +106,18 @@ def _percentile(sorted_values: list[float], q: float) -> float:
     return sorted_values[low] + (sorted_values[high] - sorted_values[low]) * (pos - low)
 
 
-def _distribution(values: list[Fraction]) -> dict[str, Any]:
+def distribution(values: list[Fraction]) -> dict[str, Any]:
     if not values:
         return {"count": 0}
     data = sorted(float(v) for v in values)
     return {
         "count": len(data),
         "mean": round(sum(data) / len(data), 3),
-        "median": round(_percentile(data, 0.5), 3),
-        "p10": round(_percentile(data, 0.1), 3),
-        "p25": round(_percentile(data, 0.25), 3),
-        "p75": round(_percentile(data, 0.75), 3),
-        "p90": round(_percentile(data, 0.9), 3),
+        "median": round(percentile(data, 0.5), 3),
+        "p10": round(percentile(data, 0.1), 3),
+        "p25": round(percentile(data, 0.25), 3),
+        "p75": round(percentile(data, 0.75), 3),
+        "p90": round(percentile(data, 0.9), 3),
         "min": round(data[0], 3),
         "max": round(data[-1], 3),
     }
@@ -146,15 +146,15 @@ def build_genre_profile(
     return {
         "projects": len(stats),
         "total_duration_seconds": round(float(total), 3),
-        "cut_length_seconds": _distribution(cuts_all),
+        "cut_length_seconds": distribution(cuts_all),
         "cuts_per_minute": round(len(cuts_all) / minutes, 3),
         "transitions_per_minute": round(sum(s.transitions for s in stats) / minutes, 3),
         "gaps_per_minute": round(sum(s.gaps for s in stats) / minutes, 3),
         "markers_per_minute": round(sum(s.markers for s in stats) / minutes, 3),
         "connected_per_minute": round(sum(s.connected for s in stats) / minutes, 3),
         "marker_margin_seconds": {
-            "before": _distribution([m for s in stats for m in s.margins_before]),
-            "after": _distribution([m for s in stats for m in s.margins_after]),
+            "before": distribution([m for s in stats for m in s.margins_before]),
+            "after": distribution([m for s in stats for m in s.margins_after]),
         },
         "audio_role_share": {
             name: round(count / role_total, 3) for name, count in sorted(roles.items())

@@ -29,7 +29,10 @@ INSTRUCTIONS = (
     "【流れ】\n"
     "1. understand_video で素材を調べる (音のピーク・動き・声の文字・撮影日時)。"
     "見せ場は、extract_frames で画像を取り出して、目で確かめてから決める。\n"
-    "2. テロップや導入の見た目は、過去の FCPXML から選ぶ (fcp_list_title_templates)。\n"
+    "2. 過去の完成版の FCPXML があれば、analyze_habits で編集の事実 (カットの長さ・スロー・ズーム・"
+    "テロップ・導入と締め) を数え、その数字と文面から、利用者の癖を読み取る。"
+    "癖は、必ず数字で裏づける (どれだけ使うか、使わないことも癖)。"
+    "テロップや導入の見た目は、過去の FCPXML から選ぶ (fcp_list_title_templates)。\n"
     "3. 編集プランを考える。時刻はすべて動画ファイルの先頭からの秒 (理解メモと同じ)。"
     "内容は、粗編集 (cuts)・スロー (slowmo、標準は 50%)・ズーム (zoom)・テロップ (telops)・"
     "導入 (intro)・締め (outro)。\n"
@@ -464,6 +467,37 @@ def understand_video(
             duration_s=duration_s,
             save=save,
         )
+    except FcpAssistError as exc:
+        raise ToolError(str(exc)) from None
+
+
+@server.tool(
+    name="analyze_habits",
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+    ),
+)
+def analyze_habits(
+    paths: Annotated[
+        list[str],
+        Field(
+            min_length=1,
+            max_length=200,
+            description="過去の完成版の FCPXML (.fcpxml / .fcpxmld) のパス (許可フォルダの中)。",
+        ),
+    ],
+    name: Annotated[
+        str | None, Field(default=None, max_length=100, description="保存するファイルの名前。")
+    ] = None,
+) -> dict[str, Any]:
+    """過去の完成版から、編集の事実 (カットの長さ・スロー・ズーム・テロップ・導入と締め) を数える。
+
+    数えるだけで、癖の解釈は行わない。結果 (summary) を読んで、癖 (言い回し、いつ何を入れるか、
+    頻度) を日本語のスタイルガイドにまとめるのは、AI の仕事。結論は必ず数字と照らす。
+    許可フォルダに新しい .habits.json を保存する (元のファイルは変更しない)。
+    """
+    try:
+        return service.analyze_habits_files(paths, name)
     except FcpAssistError as exc:
         raise ToolError(str(exc)) from None
 

@@ -63,7 +63,7 @@ class Template:
     resources: dict[str, ET.Element] = field(default_factory=dict)  # 元の resources (id → 要素)
 
 
-def _is_emoji(ch: str) -> bool:
+def is_emoji(ch: str) -> bool:
     code = ord(ch)
     return code in _EMOJI_JOINERS or any(lo <= code <= hi for lo, hi in _EMOJI_RANGES)
 
@@ -72,7 +72,7 @@ def split_trailing_emoji(text: str) -> tuple[str, str]:
     """文字の末尾の絵文字 (と、その前の空白) を分ける。(本文, 絵文字)。"""
     body = text.rstrip()
     end = len(body)
-    while end > 0 and (_is_emoji(body[end - 1]) or body[end - 1] == " "):
+    while end > 0 and (is_emoji(body[end - 1]) or body[end - 1] == " "):
         end -= 1
     emoji = body[end:].strip()
     # 絵文字だけの文字、または末尾に絵文字が無い文字は、分けない
@@ -81,7 +81,7 @@ def split_trailing_emoji(text: str) -> tuple[str, str]:
     return body[:end].rstrip(), emoji
 
 
-def _color_hex(value: str | None) -> str | None:
+def color_hex(value: str | None) -> str | None:
     """ "0.9 0.25 0.92 1" のような色 (0〜1) を "#E640EB" にする。"""
     if not value:
         return None
@@ -94,7 +94,7 @@ def _color_hex(value: str | None) -> str | None:
     return "#" + "".join(f"{round(min(max(p, 0.0), 1.0) * 255):02X}" for p in parts)
 
 
-def _title_text(title: ET.Element) -> str:
+def title_text(title: ET.Element) -> str:
     """タイトルの文字。ラン (text-style) の中身だけをつなぐ (XML の整形用の空白は入れない)。"""
     text = title.find("text")
     if text is None:
@@ -102,7 +102,7 @@ def _title_text(title: ET.Element) -> str:
     return "".join("".join(run.itertext()) for run in text if run.tag == "text-style").strip()
 
 
-def _position_value(title: ET.Element) -> str | None:
+def position_value(title: ET.Element) -> str | None:
     """タイトルの位置 (param の「位置」/ Position の値)。"""
     return next(
         (p.get("value") for p in title.findall("param") if p.get("name") in ("位置", "Position")),
@@ -112,20 +112,20 @@ def _position_value(title: ET.Element) -> str | None:
 
 def _describe(title: ET.Element, effect: ET.Element, index: int) -> dict[str, Any]:
     definition = title.find("text-style-def/text-style")
-    position = _position_value(title)
+    position = position_value(title)
     duration = title.get("duration")
     return {
         "index": index,
         "effect": effect.get("name", ""),
         "font": definition.get("font") if definition is not None else None,
         "font_size": definition.get("fontSize") if definition is not None else None,
-        "color": _color_hex(definition.get("fontColor")) if definition is not None else None,
+        "color": color_hex(definition.get("fontColor")) if definition is not None else None,
         "bold": (definition.get("bold") == "1") if definition is not None else None,
         "position": position,
         "duration_seconds": round(float(parse_time(duration)), 3) if duration else None,
         "lane": title.get("lane"),
         "animated": title.find(".//keyframeAnimation") is not None,
-        "sample_text": _title_text(title)[:60],
+        "sample_text": title_text(title)[:60],
     }
 
 
