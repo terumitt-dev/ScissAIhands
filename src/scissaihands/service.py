@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .ai import prompts as ai_prompts
+from .ai import runner as ai_runner
+from .ai.schema import PLAN_SCHEMA
 from .analysis import motion, peaks, speech
 from .analysis.ffmpeg import (
     SAMPLE_RATE,
@@ -1291,4 +1294,143 @@ def verify_style_guide_file(path: str, *, habits_path: str | None = None) -> dic
         "guide": parsed.guide,
         "habits": parsed.habits if habits_path is None else checked_habits,
         **_summary_of(results),
+    }
+
+
+_AI_PLAN_KEYS = frozenset({"title", "cuts", "slowmo", "zoom", "telops", "intro"})
+DURATION_SLACK_S = 1.0  # 調べた範囲の前後に、これだけの余裕を許す (丸めのため)
+
+
+def _plan_from_ai(
+    data: dict[str, Any],
+    *,
+    template_seconds: list[float | None],
+    window: tuple[float, float],
+    outro_source: str | None,
+) -> dict[str, Any]:
+    """AI の返答 (スキーマに合うはずの JSON) を、プランにする。信用せず、ここで検査する。
+
+    window は、理解メモが調べた範囲 (開始, 終わり。動画ファイルの先頭からの秒)。
+    template_seconds は、各テンプレートの、表示の長さ (番号順)。テロップが長さを省くと使われる。
+    """
+    unexpected = sorted(set(data) - _AI_PLAN_KEYS)
+    if unexpected:  # 締め・素材の位置など、AI に決めさせない項目が混ざっていたら、断る
+        raise FcpAssistError(
+            f"AI が、決めさせていない項目を返しました: {', '.join(unexpected)}",
+            hint="もう一度試してください。",
+        )
+    for key in ("cuts", "slowmo", "zoom", "telops"):  # 型が違う返答は、検査の前に断る
+        items = data.get(key)
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise FcpAssistError(
+                f"AI の返答の形が不正です ({key} が、{{ ... }} の配列ではありません)。",
+                hint="もう一度試してください。",
+            )
+    if "intro" in data and data["intro"] is not None and not isinstance(data["intro"], dict):
+        raise FcpAssistError("AI の返答の形が不正です (intro)。", hint="もう一度試してください。")
+    plan_data: dict[str, Any] = {"schema_version": 1, **data}
+    for item in plan_data["slowmo"]:
+        item.setdefault("speed", 50)  # 標準は 50%
+    if not plan_data.get("intro"):
+        plan_data.pop("intro", None)
+    if outro_source:  # 締めは、AI には決めさせない (パスを作らせない)
+        plan_data["outro"] = {"source": outro_source, "reason": "いつもの締め"}
+    parsed = plan.parse_plan(plan_data)  # 形と値の検査 (AI の返答でも、同じ)
+    used = [t.template for t in parsed.telops] + ([parsed.intro.template] if parsed.intro else [])
+    for index in used:
+        if index >= len(template_seconds):
+            raise FcpAssistError(
+                f"AI が、一覧にないテンプレート ({index}) を選びました。",
+                hint="もう一度試すか、テンプレートの一覧 (過去の FCPXML) を確かめてください。",
+            )
+    low, high = window[0] - DURATION_SLACK_S, window[1] + DURATION_SLACK_S
+    times = [t for c in parsed.cuts for t in (c.start, c.end)]
+    times += [t for s_ in parsed.slowmo for t in (s_.start, s_.end)]
+    times += [t for z in parsed.zoom for t in (z.start, z.end)]
+    for telop in parsed.telops:
+        # 長さを省くと、テンプレートの長さで表示される (add_titles と同じ)
+        shown = telop.duration if telop.duration is not None else template_seconds[telop.template]
+        times += [telop.time, telop.time + (shown or 0)]
+    if any(not low <= float(t) <= high for t in times):
+        raise FcpAssistError(
+            "AI が、調べた範囲の外の時刻を返しました。",
+            hint=f"調べたのは、動画の {window[0]:g}〜{window[1]:g} 秒です。もう一度試して。",
+        )
+    return plan_data
+
+
+def propose_plan_file(
+    notes_path: str,
+    *,
+    template_sources: list[str],
+    request: str = "",
+    feedback: str | None = None,
+    previous_plan: str | None = None,
+    style_guide: str | None = None,
+    outro_source: str | None = None,
+    backend: str = "claude",
+    name: str | None = None,
+    send: bool = True,
+) -> dict[str, Any]:
+    """理解メモから、AI に編集プランの案を作らせて、検査して、新しい .plan.json に保存する。
+
+    AI には、道具を与えない。渡すのは、文字と数値だけ (理解メモ・テンプレート・癖の主張・依頼)。
+    send=False なら、AI を呼ばず、送る内容 (prompt) だけを返す。下書きは作らない (承認が先)。
+    """
+    root_dir = allowed_root()
+    _, notes = _read_json_in_root(
+        notes_path, root_dir, "理解メモ", "understand_video で作った .notes.json を指定します。"
+    )
+    if not isinstance(notes, dict) or "audio_peaks" not in notes:
+        raise FcpAssistError(
+            "理解メモの形式が不正です。", hint="understand_video の結果を指定します。"
+        )
+    window = ai_prompts.analyzed_window(notes)
+    if window is None:  # 時刻の検査ができないので、AI に送る前に断る (手で壊したメモなど)
+        raise FcpAssistError(
+            "理解メモに、調べた範囲 (analyzed) がありません。",
+            hint="understand_video で、理解メモを作り直してください。",
+        )
+    templates = _load_templates(template_sources, root_dir)
+    descriptors = titles.list_descriptors(templates)
+    template_seconds = [d.get("duration_seconds") for d in descriptors]
+    claims: list[str] = []
+    if style_guide:
+        checked = verify_style_guide_file(style_guide)
+        claims = [r["text"] for r in checked["results"] if r["ok"]]  # 数字で裏づいた主張だけ
+    previous: dict[str, Any] | None = None
+    if previous_plan:
+        _, loaded = _read_json_in_root(
+            previous_plan, root_dir, "前のプラン", "save_plan で保存したプランを指定します。"
+        )
+        plan.parse_plan(loaded)  # 検査してから、渡す
+        previous = {k: v for k, v in loaded.items() if k != "outro"}
+    prompt = ai_prompts.build_plan_prompt(
+        notes=ai_prompts.compact_notes(notes),
+        templates=ai_prompts.compact_templates(descriptors),
+        claims=claims,
+        request=request,
+        feedback=feedback,
+        previous_plan=previous,
+    )
+    if not send:
+        return {"sent": False, "prompt": prompt, "chars": len(prompt), "backend": backend}
+    result = ai_runner.run_structured(backend, prompt, PLAN_SCHEMA)
+    plan_data = _plan_from_ai(
+        result.data,
+        template_seconds=template_seconds,
+        window=window,
+        outro_source=outro_source,
+    )
+    saved = save_plan_file(plan_data, name or "AI案")
+    return {
+        "sent": True,
+        "plan": saved["plan"],
+        "description": saved["description"],
+        "backend": result.backend,
+        "cost_usd": result.cost_usd,
+        "seconds": result.seconds,
+        "chars": len(prompt),
+        "claims_used": len(claims),
+        "note": "AI の案です。確認して、承認してから、下書きを作ります (まだ作っていません)。",
     }

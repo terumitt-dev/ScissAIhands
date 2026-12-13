@@ -60,6 +60,21 @@ def build_parser() -> argparse.ArgumentParser:
                        help="テロップの見た目の元にする、過去の FCPXML。")  # fmt: skip
     build.add_argument("--dry-run", action="store_true", help="適用できるかの確認だけ。")
 
+    propose = sub.add_parser("propose", help="理解メモから、AI に編集プランの案を作らせる。")
+    propose.add_argument("notes", help="理解メモ (.notes.json)。")
+    propose.add_argument("--templates", nargs="+", required=True, metavar="FCPXML",
+                         help="テロップの見た目の元にする、過去の FCPXML。")  # fmt: skip
+    propose.add_argument("--request", default="", help="AI への依頼 (どんな動画にしたいか)。")
+    propose.add_argument("--feedback", default=None, help="前のプランへの修正の依頼。")
+    propose.add_argument("--previous", default=None, help="前のプラン (.plan.json)。")
+    propose.add_argument("--style", default=None, help="スタイルガイド (.style.json)。")
+    propose.add_argument("--outro", default=None, help="締めの元にする過去の FCPXML。")
+    propose.add_argument("--backend", default="claude", help="呼ぶ AI (いまは claude)。")
+    propose.add_argument("--name", default=None, help="保存するプランの名前。")
+    propose.add_argument("--dry-run", action="store_true", help="AI を呼ばず、送る内容だけを出す。")
+    propose.add_argument("--yes", action="store_true",
+                         help="AI に、内容 (文字と数値) を送ることに同意する。")  # fmt: skip
+
     habit = sub.add_parser("habits", help="過去の完成版から、編集の事実を数える (癖の学習の材料)。")
     habit.add_argument("paths", nargs="+", help="過去の完成版の FCPXML。")
     habit.add_argument("--name", default=None, help="保存するファイルの名前。")
@@ -103,7 +118,28 @@ def _run_verify_style_guide(args: argparse.Namespace) -> dict[str, Any]:
     return service.verify_style_guide_file(args.path, habits_path=args.habits)
 
 
+def _run_propose(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.dry_run and not args.yes:
+        raise FcpAssistError(
+            "AI を呼ぶには、同意が必要です。",
+            hint="送る内容は --dry-run で確認できます。送ってよければ --yes を付けてください。",
+        )
+    return service.propose_plan_file(
+        args.notes,
+        template_sources=args.templates,
+        request=args.request,
+        feedback=args.feedback,
+        previous_plan=args.previous,
+        style_guide=args.style,
+        outro_source=args.outro,
+        backend=args.backend,
+        name=args.name,
+        send=not args.dry_run,
+    )
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
+    "propose": _run_propose,
     "habits": _run_habits,
     "verify-style-guide": _run_verify_style_guide,
     "understand": _run_understand,
