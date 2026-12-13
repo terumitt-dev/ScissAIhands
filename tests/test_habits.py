@@ -39,7 +39,8 @@ def draft(projects_dir) -> str:
 
 def _facts(projects_dir: Path, name: str) -> dict:
     root = ET.parse(projects_dir / name).getroot()  # noqa: S314 (テストの自作ファイル)
-    (item,) = habits.extract_all(root)
+    (item,), skipped = habits.extract_all(root)
+    assert skipped == []
     return item
 
 
@@ -96,19 +97,43 @@ def test_clips_are_counted_without_gaps_and_generators(projects_dir, draft):
     )  # 本編 (スロー分を含む)
 
 
-def test_speed_ramps_are_flagged_not_averaged():
-    clip = ET.fromstring(  # noqa: S314 (テストの自作ファイル)
-        '<asset-clip ref="r1" offset="0s" duration="10s">'
-        '<timeMap><timept time="0s" value="0s"/><timept time="2s" value="1s"/>'
-        '<timept time="10s" value="8s"/></timeMap></asset-clip>'
+def _xml(text: str) -> ET.Element:
+    return ET.fromstring(text)  # noqa: S314 (テストの自作の短い XML)
+
+
+def _clip(points: list[tuple[str, str]]) -> ET.Element:
+    """(time, value) の点を持つ timeMap の付いた、10 秒のクリップ。"""
+    inner = "".join(f'<timept time="{t}" value="{v}"/>' for t, v in points)
+    return _xml(
+        f'<asset-clip ref="r1" offset="0s" duration="10s"><timeMap>{inner}</timeMap></asset-clip>'
     )
-    speed, ramp = habits._speed_percent(clip)  # noqa: SLF001
-    assert ramp is True and speed == 80.0
+
+
+def test_speed_ramps_are_flagged_and_keep_the_speed_of_each_section():
+    info = habits._speed_info(  # noqa: SLF001
+        _clip([("0s", "0s"), ("2s", "1s"), ("10s", "8s")])
+    )
+    assert info["ramp"] is True and info["kind"] == "slow"
+    assert info["segment_speeds"] == [50.0, 87.5]  # 区間ごとの速度。平均 (80%) だけではない
+
+
+def test_constant_speed_is_not_a_ramp_even_with_three_points():
+    info = habits._speed_info(  # noqa: SLF001
+        _clip([("0s", "0s"), ("2s", "1s"), ("4s", "2s")])
+    )
+    assert info["ramp"] is False and info["speed_percent"] == 50.0 and "segment_speeds" not in info
+
+
+def test_fast_forward_and_normal_speed_are_classified():
+    fast = habits._speed_info(_clip([("0s", "0s"), ("5s", "10s")]))  # noqa: SLF001
+    assert fast["kind"] == "fast" and fast["speed_percent"] == 200.0
+    same = habits._speed_info(_clip([("0s", "0s"), ("5s", "5s")]))  # noqa: SLF001
+    assert same["kind"] == "normal"
 
 
 def test_clip_without_retime_has_no_speed():
     clip = ET.fromstring('<asset-clip ref="r1" duration="1s"/>')  # noqa: S314 (自作)
-    assert habits._speed_percent(clip) == (None, False)  # noqa: SLF001
+    assert habits._speed_info(clip) is None  # noqa: SLF001
 
 
 def test_zero_length_project_is_refused(projects_dir):
@@ -120,7 +145,7 @@ def test_zero_length_project_is_refused(projects_dir):
         )
     )
     root = ET.fromstring(text)  # noqa: S314 (テストの自作ファイル)
-    assert habits.extract_all(root) == []
+    assert habits.extract_all(root) == ([], [])
 
 
 # --- 集計 ---------------------------------------------------------------------------------
@@ -296,3 +321,126 @@ def test_titles_connected_to_a_clip_are_placed_by_the_parents_start(projects_dir
     name = service.build_from_plan_file(RAW, "p.json", template_sources=TEMPLATES)["output"]
     telop = next(t for t in _facts(projects_dir, name)["titles"] if t["lines"] == ["位置"])
     assert telop["at_seconds"] == pytest.approx(4.0, abs=0.1)  # 切り出しの先頭から 4 秒
+
+
+def _facts_for(projects_dir: Path, mutate) -> dict:
+    """sample_raw を mutate(root) で書き換えたものを集計する (1 つのプロジェクト)。"""
+    root = ET.parse(projects_dir / RAW).getroot()  # noqa: S314 (テストの自作ファイル)
+    mutate(root)
+    (item,), skipped = habits.extract_all(root)
+    assert skipped == []
+    return item
+
+
+def _retime(root: ET.Element, points: list[tuple[str, str]]) -> None:
+    clip = root.find(".//spine/asset-clip")
+    time_map = ET.SubElement(clip, "timeMap")
+    for time, value in points:
+        ET.SubElement(time_map, "timept", {"time": time, "value": value, "interp": "linear"})
+
+
+def test_ramps_are_recorded_but_kept_out_of_the_fixed_speed_summary(projects_dir):
+    facts = _facts_for(
+        projects_dir, lambda r: _retime(r, [("0s", "0s"), ("2s", "1s"), ("10s", "8s")])
+    )
+    (record,) = facts["slowmo"]
+    assert record["ramp"] is True and record["segment_speeds"] == [50.0, 87.5]
+    summary = habits.summarize([facts])
+    assert summary["slowmo"]["ramps"] == 1
+    assert summary["slowmo"]["speed_percent"] == [] and summary["slowmo"]["seconds"] == {"count": 0}
+    assert summary["slowmo"]["share_of_projects"] == 0.0  # 一定の速度のスローは、使っていない
+
+
+def test_fast_forward_is_not_counted_as_slowmo(projects_dir):
+    facts = _facts_for(projects_dir, lambda r: _retime(r, [("0s", "0s"), ("5s", "10s")]))
+    summary = habits.summarize([facts])
+    assert summary["slowmo"]["fast_forward"] == 1 and summary["slowmo"]["speed_percent"] == []
+
+
+def test_constant_slowmo_is_counted_normally(projects_dir):
+    facts = _facts_for(projects_dir, lambda r: _retime(r, [("0s", "0s"), ("10s", "5s")]))
+    summary = habits.summarize([facts])
+    assert summary["slowmo"]["speed_percent"] == [[50.0, 1]] and summary["slowmo"]["ramps"] == 0
+
+
+def _append_spine(root: ET.Element, xml: str) -> None:
+    root.find(".//spine").append(_xml(xml))
+
+
+def test_a_trailing_gap_and_title_without_a_background_are_not_a_closing(projects_dir):
+    """本編の最後の空白やテロップは、締めではない (テロップの集計から落とさない)。"""
+
+    def add(root):
+        root.find("resources").append(_xml('<effect id="r9" name="基本のタイトル" uid="u"/>'))
+        _append_spine(root, '<gap name="g" offset="180000/3000s" duration="30/30s" start="0s"/>')
+        _append_spine(
+            root,
+            '<title ref="r9" offset="182000/3000s" duration="30/30s" name="t" start="0s">'
+            '<text><text-style ref="a">最後のテロップ</text-style></text>'
+            '<text-style-def id="a"><text-style font="Helvetica" fontSize="50"/></text-style-def>'
+            "</title>",
+        )
+
+    facts = _facts_for(projects_dir, add)
+    assert facts["tail"] == []
+    (title,) = facts["titles"]
+    assert title["zone"] == "telop" and title["lines"] == ["最後のテロップ"]
+
+
+def test_a_real_closing_is_still_found_after_a_telop_run(projects_dir, draft):
+    facts = _facts_for_draft(projects_dir, draft)
+    assert [t["kind"] for t in facts["tail"]] == ["video", "gap"]
+
+
+def _facts_for_draft(projects_dir: Path, name: str) -> dict:
+    return _facts(projects_dir, name)
+
+
+def test_a_broken_crop_value_does_not_stop_the_whole_analysis(projects_dir):
+    def break_crop(root):
+        clip = root.find(".//spine/asset-clip")
+        crop = ET.SubElement(clip, "adjust-crop", {"mode": "pan"})
+        ET.SubElement(crop, "pan-rect", {"left": "xx", "top": "0", "right": "0", "bottom": "0"})
+        ET.SubElement(crop, "pan-rect", {"left": "0", "top": "0", "right": "0", "bottom": "0"})
+
+    facts = _facts_for(projects_dir, break_crop)
+    assert facts["zooms"] == []  # 壊れた値は数えない。ほかの事実は、そのまま数えられる
+    assert facts["clip_seconds"]
+
+
+def test_one_failing_project_does_not_stop_the_other_projects(projects_dir, monkeypatch):
+    root = ET.parse(projects_dir / RAW).getroot()  # noqa: S314 (テストの自作ファイル)
+    project = root.find(".//project")
+    second = ET.fromstring(ET.tostring(project))  # noqa: S314
+    second.set("name", "second")
+    root.find(".//event").append(second)
+    real = habits.extract_facts
+    calls = {"n": 0}
+
+    def flaky(root, seq):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ValueError("壊れた値")
+        return real(root, seq)
+
+    monkeypatch.setattr(habits, "extract_facts", flaky)
+    facts, skipped = habits.extract_all(root)
+    assert len(facts) == 1 and len(skipped) == 1 and "不正" in skipped[0]
+
+
+def test_text_and_emoji_are_counted_over_every_text_box(projects_dir):
+    """複数の文字の枠を持つタイトルで、1 つ目の枠が空でも、2 つ目以降の文字と絵文字を数える。"""
+    plan = {
+        "schema_version": 1,
+        "telops": [{"time": 10, "text": "", "lines": ["本文👍"], "duration": 1, "template": 0}],
+    }
+    # 空の本文は、プランの検査で断られるので、本文は 1 文字にして、2 つ目の枠で数える
+    plan["telops"][0]["text"] = "あ"
+    (projects_dir / "p.json").write_text(json.dumps(plan), encoding="utf-8")
+    name = service.build_from_plan_file(RAW, "p.json", template_sources=TEMPLATES)["output"]
+    telop = next(t for t in _facts(projects_dir, name)["titles"] if t["zone"] == "telop")
+    assert (
+        telop["lines"] == ["あ", "本文👍"] and telop["chars"] == len("あ本文👍") and telop["emoji"]
+    )
+    summary = habits.summarize([_facts(projects_dir, name)])
+    assert summary["telops"]["emoji_share"] == 1.0

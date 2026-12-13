@@ -1161,9 +1161,12 @@ def analyze_habits_files(paths: list[str], name: str | None = None) -> dict[str,
     for number, path in enumerate(paths, start=1):
         file_path, _ = resolve_fcpxml_file(path, root_dir)  # 許可の外は、ここで断る
         try:
-            facts += habits.extract_all(document.load(file_path).root)
+            found, reasons = habits.extract_all(document.load(file_path).root)
         except FcpAssistError as exc:  # 1 つの失敗で、全体を止めない (理由は返す)
             skipped.append(f"{number} 番目: {exc.message}")
+            continue
+        facts += found
+        skipped += [f"{number} 番目の {reason}" for reason in reasons]
     if not facts:
         raise FcpAssistError(
             "数えられるプロジェクトがありませんでした。",

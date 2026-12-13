@@ -21,7 +21,7 @@ from ..errors import FcpAssistError
 from .profile import distribution
 from .timecode import parse_time
 from .timeline import SequenceInfo, has_time_remap, item_duration, list_sequences
-from .titles import color_hex, is_emoji, position_value, title_text
+from .titles import color_hex, is_emoji, position_value
 from .zoom import frame_size
 
 SCHEMA_VERSION = 1
@@ -29,27 +29,41 @@ MAX_TITLE_SAMPLES = 80
 MAX_SAMPLE_CHARS = 60
 # 本編のクリップとして数える要素 (背景の generator や空白は、含めない)
 _CLIP_TAGS = frozenset({"asset-clip", "clip", "ref-clip", "mc-clip", "sync-clip"})
-OPENING_SECONDS = 5.0  # この秒数までに始まるタイトルを「冒頭のタイトル」と呼ぶ
+# この秒数までに始まるタイトル (締め以外) を、冒頭のタイトル (導入) と数える。
+# 導入のない動画では、最初のテロップが導入に入るので、あくまで目安 (傾向を見るための区分)
+OPENING_SECONDS = 5.0
 
 
 def _seconds(value: Fraction) -> float:
     return round(float(value), 3)
 
 
-def _speed_percent(clip: ET.Element) -> tuple[float | None, bool]:
-    """クリップの速度 (%) と、途中で速度が変わる (ランプ) か。速度変更がなければ (None, False)。"""
+def _speed_info(clip: ET.Element) -> dict[str, Any] | None:
+    """クリップの速度。速度変更がなければ None。
+
+    ramp: 途中で速度が変わる (3 点以上の timeMap)。平均は意味を持たないので、区間ごとの速度を持つ。
+    kind: slow (100% 未満) / fast (100% 超) / normal。
+    """
     time_map = clip.find("timeMap")
     if time_map is None:
-        return None, False
+        return None
     points = time_map.findall("timept")
     if len(points) < 2:
-        return None, False
-    first, last = points[0], points[-1]
-    dt = parse_time(last.get("time", "0s")) - parse_time(first.get("time", "0s"))
-    dv = parse_time(last.get("value", "0s")) - parse_time(first.get("value", "0s"))
-    if dt == 0:
-        return None, False
-    return round(float(dv / dt) * 100, 1), len(points) > 2
+        return None
+    pairs = [(parse_time(p.get("time", "0s")), parse_time(p.get("value", "0s"))) for p in points]
+    segments = []
+    for (t0, v0), (t1, v1) in zip(pairs, pairs[1:], strict=False):
+        if t1 == t0:
+            return None
+        segments.append(round(float((v1 - v0) / (t1 - t0)) * 100, 1))
+    dt = pairs[-1][0] - pairs[0][0]
+    average = round(float((pairs[-1][1] - pairs[0][1]) / dt) * 100, 1) if dt else 0.0
+    ramp = len(segments) > 1 and len({*segments}) > 1
+    kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
+    info: dict[str, Any] = {"speed_percent": average, "ramp": ramp, "kind": kind}
+    if ramp:
+        info["segment_speeds"] = segments
+    return info
 
 
 def _crop_scales(
@@ -67,11 +81,14 @@ def _crop_scales(
     except FcpAssistError:
         return None
     scales = []
-    for rect in rects:
-        visible = width - Fraction(rect.get("left", "0")) - Fraction(rect.get("right", "0"))
-        if visible <= 0:
-            return None
-        scales.append(round(float(width / visible), 3))
+    try:
+        for rect in rects:
+            visible = width - Fraction(rect.get("left", "0")) - Fraction(rect.get("right", "0"))
+            if visible <= 0:
+                return None
+            scales.append(round(float(width / visible), 3))
+    except (ValueError, ZeroDivisionError):
+        return None  # 壊れた値は、数えない (全体を落とさない)
     return scales[0], scales[1]
 
 
@@ -95,7 +112,7 @@ def _title_fact(
         "".join("".join(run.itertext()) for run in box if run.tag == "text-style").strip()
         for box in title.findall("text")
     ]
-    text = title_text(title)
+    text = "".join(boxes)  # すべての文字の枠 (複数の枠を持つタイトルも)
     # 区分: 締めの中 (毎回同じ定型) / 冒頭 (導入) / それ以外 (テロップ)
     if in_tail:
         zone = "closing"
@@ -152,6 +169,10 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
             tail.append(item)
         else:
             break
+    tail.reverse()  # 先頭から末尾の順に
+    while tail and tail[0].tag != "video":  # 締めは、背景 (video) から始まる並びだけ
+        tail.pop(0)
+    tail.reverse()
     tail_ids = {id(t) for t in tail}
     for item in items:
         if item.tag == "transition":
@@ -163,16 +184,12 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
         if item.tag in _CLIP_TAGS:
             duration = item_duration(root, item)
             facts["clip_seconds"].append(_seconds(duration))
-            speed, ramp = _speed_percent(item)
-            if speed is not None and has_time_remap(item):
+            speed = _speed_info(item) if has_time_remap(item) else None
+            if speed is not None and speed["kind"] != "normal":
                 facts["slowmo"].append(
-                    {
-                        "speed_percent": speed,
-                        "seconds": _seconds(duration),
-                        "at": round(float(offset / total), 3),
-                    }
+                    {**speed, "seconds": _seconds(duration), "at": round(float(offset / total), 3)}
                 )
-            facts["speed_ramps"] += int(ramp)
+                facts["speed_ramps"] += int(speed["ramp"])
             scales = _crop_scales(root, item, seq)
             if scales is not None:
                 facts["zooms"].append(
@@ -206,9 +223,22 @@ def extract_facts(root: ET.Element, seq: SequenceInfo) -> dict[str, Any]:
     return facts
 
 
-def extract_all(root: ET.Element) -> list[dict[str, Any]]:
-    """ファイルの中の、すべてのプロジェクトの事実。長さ 0 のものは、数えない。"""
-    return [extract_facts(root, seq) for seq in list_sequences(root) if seq.duration > 0]
+def extract_all(root: ET.Element) -> tuple[list[dict[str, Any]], list[str]]:
+    """ファイルの中の、すべてのプロジェクトの事実と、数えられなかったものの理由。
+
+    長さ 0 のプロジェクトは、黙って数えない。1 つのプロジェクトの失敗で、全体を止めない。
+    """
+    facts: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for number, seq in enumerate(list_sequences(root), start=1):
+        if seq.duration <= 0:
+            continue
+        try:
+            facts.append(extract_facts(root, seq))
+        except (FcpAssistError, ValueError, ZeroDivisionError) as exc:
+            reason = exc.message if isinstance(exc, FcpAssistError) else "値の形式が不正です"
+            skipped.append(f"プロジェクト {number}: {reason}")
+    return facts, skipped
 
 
 def _rate(count: int, minutes: float) -> float:
@@ -224,7 +254,9 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
     total = sum(p["duration_seconds"] for p in projects)
     minutes = total / 60
     clips = [Fraction(str(v)) for p in projects for v in p["clip_seconds"]]
-    slow = [s for p in projects for s in p["slowmo"]]
+    all_speed = [s for p in projects for s in p["slowmo"]]
+    # スローの頻度・速度・長さは、一定の速度のスローだけで数える (ランプの平均や早送りは混ぜない)
+    slow = [s for s in all_speed if s["kind"] == "slow" and not s["ramp"]]
     zooms = [z for p in projects for z in p["zooms"]]
     titles = [t for p in projects for t in p["titles"]]
     opening = [t for t in titles if t["zone"] == "opening"]
@@ -253,11 +285,14 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
             "transitions_per_minute": _rate(sum(p["transitions"] for p in projects), minutes),
         },
         "slowmo": {
-            "share_of_projects": share(lambda p: bool(p["slowmo"])),
+            "share_of_projects": share(
+                lambda p: any(x["kind"] == "slow" and not x["ramp"] for x in p["slowmo"])
+            ),
             "per_minute": _rate(len(slow), minutes),
             "speed_percent": usage(slow, "speed_percent"),
             "seconds": distribution([Fraction(str(s["seconds"])) for s in slow]),
-            "ramps": sum(p["speed_ramps"] for p in projects),
+            "ramps": sum(1 for s in all_speed if s["ramp"]),
+            "fast_forward": sum(1 for s in all_speed if s["kind"] == "fast"),
         },
         "zoom": {
             "share_of_projects": share(lambda p: bool(p["zooms"])),
@@ -293,7 +328,7 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
             ],
         },
         "closing": {
-            "share_of_projects": round(len(tails) and sum(tails.values()) / n, 2),
+            "share_of_projects": round(sum(tails.values()) / n, 2) if tails else 0.0,
             "shapes": [[list(map(list, shape)), c] for shape, c in tails.most_common(5)],
             "seconds": distribution(
                 [Fraction(str(sum(t["seconds"] for t in p["tail"]))) for p in projects if p["tail"]]
