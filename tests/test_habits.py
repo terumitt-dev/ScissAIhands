@@ -665,3 +665,19 @@ def test_the_summary_counts_reverse_and_freeze_separately(projects_dir):
     assert slow["reverse"] == 1 and slow["freeze"] == 1
     assert slow["speed_percent"] == [] and slow["share_of_projects"] == 0.0
     assert slow["per_minute"] == 0.0  # 逆再生や止まった画像は、スローの頻度に入らない
+
+
+def test_the_same_file_listed_twice_or_through_a_link_is_counted_once(
+    projects_dir, draft, tmp_path
+):
+    link = tmp_path / "link.fcpxml"
+    link.symlink_to(projects_dir / draft)
+    from scissaihands import security
+
+    security.grant_file(str(link))
+    try:
+        result = service.analyze_habits_files([draft, draft, str(link)])
+    finally:
+        security.revoke_all_grants()
+    assert result["summary"]["projects"] == 1  # 水増しされない
+    assert len(result["skipped"]) == 2 and all("同じファイル" in s for s in result["skipped"])

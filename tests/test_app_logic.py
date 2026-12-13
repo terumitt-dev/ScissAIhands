@@ -193,3 +193,61 @@ def test_a_symlink_to_a_package_is_accepted_and_the_target_is_granted(tmp_path, 
     assert logic.classify(link).kind == logic.KIND_FCPXML
     assert logic.accept([link], logic.PAST)[0].accepted
     assert security.resolve_inside(str(bundle), projects_dir)  # 許可は実体に付く
+
+
+# --- 癖の集計を、人が読める文章にする ------------------------------------------------------
+
+
+def _habit_result(projects: int = 6, skipped: list[str] | None = None) -> dict:
+    dist = {"count": 3, "median": 2.1}
+    return {
+        "saved_to": "癖.habits.json",
+        "skipped": skipped or [],
+        "summary": {
+            "projects": projects,
+            "total_minutes": 12.5,
+            "cuts": {"per_minute": 6.65, "length_seconds": dist},
+            "slowmo": {"share_of_projects": 0.5, "per_minute": 0.8, "speed_percent": [[50.0, 3]]},
+            "zoom": {"share_of_projects": 0.0, "per_minute": 0.0},
+            "telops": {
+                "per_minute": 8.0,
+                "seconds": dist,
+                "chars": {"count": 4, "median": 7.5},
+                "emoji_share": 0.5,
+                "effects": [["基本のタイトル", 4], ["左", 1]],
+            },
+            "opening": {"share_of_projects": 1.0, "effects": [["バンパー", 6]]},
+            "closing": {"share_of_projects": 1.0},
+        },
+    }
+
+
+def test_habits_are_described_with_numbers_not_opinions():
+    text = logic.summarize_habits(_habit_result())
+    for part in (
+        "6 本",
+        "12.5 分",
+        "6.65 回",
+        "50%",
+        "速度 50% (3)",
+        "ズーム: 0%",
+        "絵文字 50%",
+        "基本のタイトル (4)",
+        "バンパー (6)",
+        "癖.habits.json",
+    ):
+        assert part in text, part
+    assert "安定" not in text  # 5 本以上なら、本数の注意は出ない
+
+
+def test_few_projects_get_a_note_and_skipped_ones_are_listed():
+    text = logic.summarize_habits(_habit_result(projects=2, skipped=["1 番目: 壊れた値"]))
+    assert "まだ 2 本" in text and "数えられなかったもの: 1 番目: 壊れた値" in text
+
+
+def test_missing_numbers_are_shown_as_a_dash_not_a_crash():
+    result = _habit_result()
+    result["summary"]["cuts"]["length_seconds"] = {"count": 0}
+    result["summary"]["slowmo"]["speed_percent"] = []
+    text = logic.summarize_habits(result)
+    assert "長さの中央値 —" in text and "速度 なし" in text
