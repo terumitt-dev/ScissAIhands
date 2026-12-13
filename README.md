@@ -47,6 +47,8 @@ uv run scissaihands app    # 画面を開く
 
 ## 編集プラン
 
+AI と進める流れの、詳しい手引きは [docs/ai-workflow.md](docs/ai-workflow.md) です。
+
 AI (Claude Code / Codex) が `understand_video` の理解メモを読み、プランを作ります。プランは JSON で、
 **時刻はすべて動画ファイルの先頭からの秒**です (理解メモと同じ)。
 
