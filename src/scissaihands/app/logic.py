@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .. import security
 from ..errors import FcpAssistError
@@ -126,3 +127,53 @@ def accept(paths: list[Path], role: str) -> list[Dropped]:
                 item = Dropped(path, KIND_UNSUPPORTED, str(exc))
         results.append(item)
     return results
+
+
+def _fmt(value: float | int | None, unit: str = "") -> str:
+    return "—" if value is None else f"{value:g}{unit}"
+
+
+def _pct(share: float) -> str:
+    return f"{share * 100:.0f}%"
+
+
+def _usage(rows: list[list[Any]], limit: int = 3, unit: str = "") -> str:
+    """よく使うものを、回数つきで並べる。数値の名前 (速度など) は、単位を付けて読みやすくする。"""
+
+    def name_of(name: Any) -> str:
+        return f"{name:g}{unit}" if isinstance(name, (int, float)) else str(name)
+
+    return "、".join(f"{name_of(name)} ({count})" for name, count in rows[:limit]) or "なし"
+
+
+def summarize_habits(result: dict[str, Any]) -> str:
+    """癖の集計 (analyze_habits の結果) を、人が読める文章にする。解釈はしない (数字を並べる)。"""
+    s = result["summary"]
+    cuts, slow, zoom, telops = s["cuts"], s["slowmo"], s["zoom"], s["telops"]
+    opening, closing = s["opening"], s["closing"]
+    cut_median = _fmt(cuts["length_seconds"].get("median"), " 秒")
+    telop_seconds = _fmt(telops["seconds"].get("median"), " 秒")
+    telop_chars = _fmt(telops["chars"].get("median"))
+    lines = [
+        f"過去の編集 {s['projects']} 本 (合計 {s['total_minutes']:g} 分) の、事実を数えました。",
+        "",
+        f"カット: 1 分に {cuts['per_minute']:g} 回、長さの中央値 {cut_median}",
+        f"スロー: {_pct(slow['share_of_projects'])} の動画で使用、"
+        f"1 分に {slow['per_minute']:g} 回、速度 {_usage(slow['speed_percent'], unit='%')}",
+        f"ズーム: {_pct(zoom['share_of_projects'])} の動画で使用、1 分に {zoom['per_minute']:g} 回",
+        f"テロップ: 1 分に {telops['per_minute']:g} 件、長さの中央値 {telop_seconds}、"
+        f"文字数の中央値 {telop_chars}、絵文字 {_pct(telops['emoji_share'])}",
+        f"  よく使う見た目: {_usage(telops['effects'])}",
+        f"導入: {_pct(opening['share_of_projects'])} の動画で使用、"
+        f"見た目 {_usage(opening['effects'])}",
+        f"締め: {_pct(closing['share_of_projects'])} の動画で使用",
+    ]
+    if s["projects"] < 5:
+        lines += ["", f"※ まだ {s['projects']} 本です。5 本以上あると、傾向が安定します。"]
+    lines += [f"数えられなかったもの: {reason}" for reason in result.get("skipped", [])]
+    lines += [
+        "",
+        f"集計を保存しました: {result['saved_to']}",
+        "次は、AI (Claude Code) に、この集計から癖をスタイルガイドにまとめてもらいます。",
+    ]
+    return "\n".join(lines)

@@ -50,7 +50,9 @@ class _Signals(QObject):
 
 
 class _Job(QRunnable):
-    """時間のかかる処理を、画面を止めずに別のスレッドで動かす。"""
+    """時間のかかる処理を、画面を止めずに別のスレッドで動かす。素材を調べる処理。"""
+
+    kind = "understand"
 
     def __init__(self, path: Path, *, use_speech: bool) -> None:
         super().__init__()
@@ -59,15 +61,31 @@ class _Job(QRunnable):
         self.use_speech = use_speech
         self.signals = _Signals()
 
+    def work(self) -> dict[str, Any]:
+        return service.understand_video_file(str(self.path), use_speech=self.use_speech)
+
     def run(self) -> None:
         try:
-            result = service.understand_video_file(str(self.path), use_speech=self.use_speech)
+            result = self.work()
         except FcpAssistError as exc:
             self.signals.failed.emit(self, str(exc))
         except Exception:  # 画面が固まらないように。詳細 (パスなど) は見せない
             self.signals.failed.emit(self, "予期しないエラーが起きました。もう一度試してください。")
         else:
             self.signals.done.emit(self, result)
+
+
+class _HabitsJob(_Job):
+    """過去の編集から、癖の事実を数える処理 (ドロップされたファイルを、読み取りだけで開く)。"""
+
+    kind = "habits"
+
+    def __init__(self, paths: list[Path]) -> None:
+        super().__init__(paths[0], use_speech=False)
+        self.paths = list(paths)
+
+    def work(self) -> dict[str, Any]:
+        return service.analyze_habits_files([str(p) for p in self.paths], "癖")
 
 
 class DropZone(QFrame):
@@ -128,6 +146,7 @@ class MainWindow(QMainWindow):
         self.workspace: Path | None = workspace
         self.store = store
         self.source: Path | None = None
+        self.past_files: list[Path] = []  # 癖の学習に使う、過去の編集 (ドロップされたもの)
         self._job: _Job | None = None  # 実行中の解析 (1 つだけ)
         self.setWindowTitle(TITLE)
         self.resize(980, 720)
@@ -162,9 +181,12 @@ class MainWindow(QMainWindow):
         self.run = QPushButton("素材を調べる")
         self.run.setObjectName("primary")
         self.run.setEnabled(False)
+        self.learn = QPushButton("癖を学習する")
+        self.learn.setEnabled(False)
         self.open_folder = QPushButton("保存先を開く")
         self.change_folder = QPushButton("保存先を変更…")
         actions.addWidget(self.run)
+        actions.addWidget(self.learn)
         actions.addWidget(self.open_folder)
         actions.addWidget(self.change_folder)
         actions.addStretch(1)
@@ -182,6 +204,7 @@ class MainWindow(QMainWindow):
         self.past.dropped.connect(lambda paths: self._accept(self.past, paths, logic.PAST))
         self.video.dropped.connect(lambda paths: self._accept(self.video, paths, logic.SOURCE))
         self.run.clicked.connect(self._start)
+        self.learn.clicked.connect(self._start_learning)
         self.open_folder.clicked.connect(self._open_workspace)
         self.change_folder.clicked.connect(self.choose_workspace)
         self._refresh()
@@ -196,7 +219,9 @@ class MainWindow(QMainWindow):
         self.open_folder.setEnabled(self.workspace is not None)
         # 解析中は、保存先の変更も、次の解析も受け付けない (途中で許可フォルダが変わらないように)
         self.change_folder.setEnabled(not busy)
-        self.run.setEnabled(not busy and self.workspace is not None and self.source is not None)
+        ready = not busy and self.workspace is not None
+        self.run.setEnabled(ready and self.source is not None)
+        self.learn.setEnabled(ready and bool(self.past_files))
 
     def choose_workspace(self) -> None:
         """結果の保存先を、利用者に選んでもらう。選んだ場所は覚えておく。"""
@@ -231,6 +256,11 @@ class MainWindow(QMainWindow):
             if accepted:
                 self.source = accepted[-1].path
                 self._refresh()
+        else:  # 過去の編集は、いくつでも足せる (同じものは、重ねない)
+            for item in accepted:
+                if item.path not in self.past_files:
+                    self.past_files.append(item.path)
+            self._refresh()
 
     def _start(self) -> None:
         if self.source is None or self.workspace is None or self._job is not None:
@@ -244,12 +274,24 @@ class MainWindow(QMainWindow):
         self._refresh()
         self.pool.start(job)
 
+    def _start_learning(self) -> None:
+        if not self.past_files or self.workspace is None or self._job is not None:
+            return
+        self.result.setPlainText(f"過去の編集 {len(self.past_files)} 本から、事実を数えています…")
+        job = _HabitsJob(self.past_files)
+        job.signals.done.connect(self._finished)
+        job.signals.failed.connect(self._failed)
+        self._job = job
+        self._refresh()
+        self.pool.start(job)
+
     def _finished(self, job: _Job, notes: dict[str, Any]) -> None:
         if job is not self._job:  # 古い解析の通知は無視する
             return
         self._job = None
         self._refresh()
-        self.result.setPlainText(summarize(notes))
+        text = logic.summarize_habits(notes) if job.kind == "habits" else summarize(notes)
+        self.result.setPlainText(text)
 
     def _failed(self, job: _Job, message: str) -> None:
         if job is not self._job:
