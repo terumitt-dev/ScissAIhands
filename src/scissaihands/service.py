@@ -1229,7 +1229,10 @@ def _read_json_in_root(path: str, root_dir: Path, what: str, hint: str) -> Any:
 
 def _verify_against_habits(guide: styleguide.StyleGuide, root_dir: Path) -> list[dict[str, Any]]:
     habits_data = _read_json_in_root(
-        guide.habits, root_dir, "癖の集計", "analyze_habits の saved_to を、habits に書きます。"
+        guide.habits,
+        root_dir,
+        "癖の集計",
+        "habits には、analyze_habits の saved_to (保存された名前) と同じ名前を書きます。",
     )
     if not isinstance(habits_data, dict):
         raise FcpAssistError("癖の集計の形式が不正です。")

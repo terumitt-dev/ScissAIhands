@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 from ..errors import FcpAssistError
@@ -151,7 +152,13 @@ def _parse_evidence(raw: Any, where: str) -> Evidence:
         value = _number(value, where)
     tolerance = 0.0
     if op == "approx":
-        tolerance = _number(raw.get("tolerance", 0), where)
+        if "tolerance" not in raw:
+            raise _fail(
+                where,
+                "approx には tolerance が必要です。",
+                "許容する差を、数値で書きます (例: 0.05)。",
+            )
+        tolerance = _number(raw["tolerance"], where)
         if tolerance < 0:
             raise _fail(where, "tolerance が負です。", "0 以上にします。")
     elif "tolerance" in raw:
@@ -174,6 +181,11 @@ def _lookup(data: Any, path: str) -> Any:
     return current
 
 
+def _exact(value: Any) -> Fraction:
+    """数値を、10 進数として、厳密な分数にする (0.4 - 0.3 が 0.1 を超える誤差を避ける)。"""
+    return Fraction(str(value))
+
+
 def _check(evidence: Evidence, actual: Any) -> tuple[bool, str]:
     """証拠 1 つを、実際の値と照らす。(合うか, 実際の値の説明)。"""
     if evidence.op == "contains":
@@ -184,7 +196,9 @@ def _check(evidence: Evidence, actual: Any) -> tuple[bool, str]:
         shown = f"{firsts[:6]}"
         return (
             any(
-                isinstance(v, (int, float)) and not isinstance(v, bool) and v == evidence.value
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and _exact(v) == _exact(evidence.value)
                 for v in firsts
             ),
             shown,
@@ -196,16 +210,18 @@ def _check(evidence: Evidence, actual: Any) -> tuple[bool, str]:
     ):
         return False, f"数値ではありません ({actual!r})"
     shown = f"{actual:g}"
-    if evidence.op == "<=":
-        return actual <= evidence.value, shown
-    if evidence.op == ">=":
-        return actual >= evidence.value, shown
-    if evidence.op == "==":
-        return actual == evidence.value, shown
+    number = _exact(actual)
     if evidence.op == "between":
-        low, high = evidence.value
-        return low <= actual <= high, shown
-    return abs(actual - evidence.value) <= evidence.tolerance, shown  # approx
+        low, high = (_exact(v) for v in evidence.value)
+        return low <= number <= high, shown
+    target = _exact(evidence.value)
+    if evidence.op == "<=":
+        return number <= target, shown
+    if evidence.op == ">=":
+        return number >= target, shown
+    if evidence.op == "==":
+        return number == target, shown
+    return abs(number - target) <= _exact(evidence.tolerance), shown  # approx
 
 
 def _expected(evidence: Evidence) -> str:

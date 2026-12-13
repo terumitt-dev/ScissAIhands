@@ -279,3 +279,55 @@ def test_saved_files_contain_no_absolute_paths(projects_dir, habits_file):
     saved = service.save_style_guide_file(_guide(habits_file, GOOD), "ガイド")
     assert str(projects_dir) not in json.dumps(saved, ensure_ascii=False)
     assert str(projects_dir) not in (projects_dir / saved["saved_to"]).read_text(encoding="utf-8")
+
+
+# --- レビュー指摘: 小数の境目で、丸め誤差のために不合格にしない ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("op", "value", "extra", "actual"),
+    [
+        ("approx", 0.3, {"tolerance": 0.1}, 0.4),  # 0.4 - 0.3 は、浮動小数点では 0.1 を超える
+        ("approx", 0.3, {"tolerance": 0.1}, 0.2),
+        ("approx", 0.7, {"tolerance": 0.2}, 0.9),
+        ("approx", 0.05, {"tolerance": 0.01}, 0.06),
+        ("<=", 0.3, {}, 0.3),
+        (">=", 0.7, {}, 0.7),
+        ("==", 0.35, {}, 0.35),
+        ("between", [0.1, 0.3], {}, 0.3),
+        ("between", [0.1, 0.3], {}, 0.1),
+    ],
+)
+def test_values_on_the_edge_of_a_decimal_range_pass(op, value, extra, actual):
+    evidence = styleguide.Evidence("a", op, value, extra.get("tolerance", 0.0))
+    assert styleguide._check(evidence, actual)[0] is True  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("op", "value", "extra", "actual"),
+    [
+        ("approx", 0.3, {"tolerance": 0.1}, 0.41),
+        ("<=", 0.3, {}, 0.31),
+        ("between", [0.1, 0.3], {}, 0.31),
+    ],
+)
+def test_values_just_outside_a_decimal_range_still_fail(op, value, extra, actual):
+    evidence = styleguide.Evidence("a", op, value, extra.get("tolerance", 0.0))
+    assert styleguide._check(evidence, actual)[0] is False  # noqa: SLF001
+
+
+def test_contains_compares_decimals_exactly_too():
+    evidence = styleguide.Evidence("a", "contains", 0.1)
+    assert styleguide._check(evidence, [[0.1, 3], [0.5, 1]])[0] is True  # noqa: SLF001
+    assert styleguide._check(evidence, [[0.2, 3]])[0] is False  # noqa: SLF001
+
+
+def test_a_boundary_claim_passes_end_to_end(projects_dir, habits_file):
+    """集計の、使う動画の割合 (小数 2 桁) が、許容の境目でも、不合格にならない。"""
+    data = json.loads((projects_dir / habits_file).read_text(encoding="utf-8"))
+    data["summary"]["zoom"]["share_of_projects"] = 0.4
+    (projects_dir / habits_file).write_text(json.dumps(data), encoding="utf-8")
+    claim = _claim(
+        "ズームは 3 割くらい", _ev("summary.zoom.share_of_projects", "approx", 0.3, tolerance=0.1)
+    )
+    assert service.save_style_guide_file(_guide(habits_file, [claim]))["all_ok"] is True

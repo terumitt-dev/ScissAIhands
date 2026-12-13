@@ -519,8 +519,9 @@ def save_style_guide(
                 '{"schema_version": 1, "habits": "癖.habits.json", "guide": "全体の説明", '
                 '"claims": [{"text": "ズームはほとんど使わない", "evidence": [{"path": '
                 '"summary.zoom.share_of_projects", "op": "<=", "value": 0.2}]}]}。'
-                "op は <=, >=, ==, between ([下限, 上限]), approx (tolerance つき), contains "
-                "(一覧に、その値がある)。証拠のない主張は、保存されない。"
+                "op は <=, >=, ==, between ([下限, 上限]), approx (tolerance が必須。"
+                "比率の「ほぼ等しい」はこれ), contains (一覧に、その値がある)。"
+                "証拠のない主張は、保存されない。"
             )
         ),
     ],
