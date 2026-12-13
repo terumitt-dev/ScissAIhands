@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import suggest as suggesting
 from .ai import prompts as ai_prompts
 from .ai import runner as ai_runner
 from .ai.schema import PLAN_SCHEMA
@@ -961,6 +962,11 @@ def _notes_path(root_dir: Path, media: Path) -> list[Path]:
     ]
 
 
+def _motion_segment_seconds(analyzed_seconds: float) -> float:
+    """動きの区間の長さ。短い動画は 2 秒。長い動画は、区間の数が上限 (1800) に収まる長さにする。"""
+    return max(2.0, float(math.ceil(analyzed_seconds / 1500)))
+
+
 def understand_video_file(
     path: str,
     *,
@@ -984,7 +990,11 @@ def understand_video_file(
     peak_result = analyze_audio_peaks_file(
         path, genre=genre, start_s=start_s, duration_s=duration_s
     )
-    motion_result = analyze_motion_file(path, genre=genre, start_s=start_s, duration_s=duration_s)
+    # 長い動画では、区間の数が上限 (MAX_SEGMENTS) を超えて、一覧が省かれるので、区間を粗くする
+    segment_s = _motion_segment_seconds(float(peak_result["analyzed"]["seconds"]))
+    motion_result = analyze_motion_file(
+        path, genre=genre, segment_s=segment_s, start_s=start_s, duration_s=duration_s
+    )
 
     speech_info: dict[str, Any]
     if not use_speech:
@@ -1005,6 +1015,17 @@ def understand_video_file(
         "recorded_at": read_creation_time(media),
         "audio_peaks": peak_result["candidates"],
         "motion_top": motion_result["top"],
+        # 動きの全区間 [開始, 終わり, 動き]。見せ場の候補を出すとき、動きが増えたかを調べるのに使う
+        **(
+            {
+                "motion_segments": [
+                    [float(x["start"]), float(x["end"]), x["motion"]]
+                    for x in motion_result["segments"]
+                ]
+            }
+            if "segments" in motion_result
+            else {"motion_segments_omitted": True}  # 空の一覧にはしない (古いメモと同じ扱い)
+        ),
         "scene_changes": motion_result["scene_changes"],
         "speech": speech_info,
         "note": (
@@ -1434,3 +1455,35 @@ def propose_plan_file(
         "claims_used": len(claims),
         "note": "AI の案です。確認して、承認してから、下書きを作ります (まだ作っていません)。",
     }
+
+
+def suggest_plan_file(
+    notes_path: str,
+    *,
+    outro_source: str | None = None,
+    name: str | None = None,
+    save: bool = True,
+) -> dict[str, Any]:
+    """理解メモから、見せ場の候補を、ルールで出して、新しい .plan.json に保存する (AI は使わない)。
+
+    音のあとに動きが増えた場面を、見せ場の候補にする。ズームは入れない。動画は見ていないので、
+    結果は「要確認」で、画像で確かめてから使う。下書きは作らない (承認が先)。
+    """
+    root_dir = allowed_root()
+    _, notes = _read_json_in_root(
+        notes_path, root_dir, "理解メモ", "understand_video で作った .notes.json を指定します。"
+    )
+    if not isinstance(notes, dict) or "audio_peaks" not in notes:
+        raise FcpAssistError(
+            "理解メモの形式が不正です。", hint="understand_video の結果を指定します。"
+        )
+    result = suggesting.suggest(notes)
+    plan_data = result["plan"]
+    if outro_source:
+        plan_data["outro"] = {"source": outro_source, "reason": "いつもの締め"}
+    parsed = plan.parse_plan(plan_data)  # 自分が作ったものも、同じ検査を通す
+    result["description"] = plan.describe(parsed)
+    if save:
+        saved = save_plan_file(plan_data, name or "候補")
+        result["plan_file"] = saved["plan"]
+    return result

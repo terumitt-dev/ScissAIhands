@@ -24,6 +24,7 @@ def test_tools_are_registered_with_safe_annotations():
         "save_plan",
         "build_from_plan",
         "analyze_habits",
+        "suggest_plan",
         "save_style_guide",
         "verify_style_guide",
     }

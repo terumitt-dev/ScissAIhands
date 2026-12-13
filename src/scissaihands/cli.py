@@ -60,6 +60,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="テロップの見た目の元にする、過去の FCPXML。")  # fmt: skip
     build.add_argument("--dry-run", action="store_true", help="適用できるかの確認だけ。")
 
+    suggest = sub.add_parser(
+        "suggest", help="理解メモから、見せ場の候補を、ルールで出す (AI なし)。"
+    )
+    suggest.add_argument("notes", help="理解メモ (.notes.json)。")
+    suggest.add_argument("--outro", default=None, help="締めの元にする過去の FCPXML。")
+    suggest.add_argument("--name", default=None, help="保存するプランの名前。")
+    suggest.add_argument("--no-save", action="store_true", help="プランを保存しない。")
+
     propose = sub.add_parser("propose", help="理解メモから、AI に編集プランの案を作らせる。")
     propose.add_argument("notes", help="理解メモ (.notes.json)。")
     propose.add_argument("--templates", nargs="+", required=True, metavar="FCPXML",
@@ -118,6 +126,12 @@ def _run_verify_style_guide(args: argparse.Namespace) -> dict[str, Any]:
     return service.verify_style_guide_file(args.path, habits_path=args.habits)
 
 
+def _run_suggest(args: argparse.Namespace) -> dict[str, Any]:
+    return service.suggest_plan_file(
+        args.notes, outro_source=args.outro, name=args.name, save=not args.no_save
+    )
+
+
 def _run_propose(args: argparse.Namespace) -> dict[str, Any]:
     if not args.dry_run and not args.yes:
         raise FcpAssistError(
@@ -140,6 +154,7 @@ def _run_propose(args: argparse.Namespace) -> dict[str, Any]:
 
 COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
     "propose": _run_propose,
+    "suggest": _run_suggest,
     "habits": _run_habits,
     "verify-style-guide": _run_verify_style_guide,
     "understand": _run_understand,

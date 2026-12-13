@@ -28,6 +28,7 @@ INSTRUCTIONS = (
     "\n"
     "【流れ】\n"
     "1. understand_video で素材を調べる (音のピーク・動き・声の文字・撮影日時)。"
+    "見せ場の最初の候補は suggest_plan (ルール。強い音のあとに動きが増えた場面)。"
     "見せ場は、extract_frames で画像を取り出して、目で確かめてから決める。\n"
     "2. 過去の完成版の FCPXML があれば、analyze_habits で編集の事実 (カットの長さ・スロー・ズーム・"
     "テロップ・導入と締め) を数え、その数字と文面から、利用者の癖を読み取る。"
@@ -469,6 +470,35 @@ def understand_video(
             duration_s=duration_s,
             save=save,
         )
+    except FcpAssistError as exc:
+        raise ToolError(str(exc)) from None
+
+
+@server.tool(
+    name="suggest_plan",
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+    ),
+)
+def suggest_plan(
+    notes: Annotated[
+        str, Field(max_length=1024, description="understand_video が作った .notes.json のパス。")
+    ],
+    outro_source: Annotated[
+        str | None,
+        Field(default=None, max_length=1024, description="締めの元にする、過去の FCPXML のパス。"),
+    ] = None,
+    name: Annotated[
+        str | None, Field(default=None, max_length=100, description="保存するプランの名前。")
+    ] = None,
+) -> dict[str, Any]:
+    """理解メモから、見せ場の候補を、ルールで出して、プランとして保存する (AI は使わない)。
+
+    強い音のあとに動きが増えた場面を、見せ場の候補にする。ズームは入れない。数値だけの判定で、
+    動画は見ていない。**extract_frames で、画像で確かめてから**、直して save_plan し直すこと。
+    """
+    try:
+        return service.suggest_plan_file(notes, outro_source=outro_source, name=name)
     except FcpAssistError as exc:
         raise ToolError(str(exc)) from None
 
