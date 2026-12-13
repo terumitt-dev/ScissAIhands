@@ -122,3 +122,49 @@ def test_media_outside_allowed_folders_is_refused(projects_dir, tmp_path_factory
     outside.write_bytes(b"x")
     with pytest.raises(FcpAssistError):
         service.create_base_project_file(str(outside))
+
+
+def test_last_frame_is_not_lost_to_decimal_rounding(video):
+    """30000/1001 fps で 302 フレームの動画は、ffprobe が 10.076733 秒と丸めて返す。"""
+    info = probe.probe(video)
+    rounded = probe.MediaInfo(
+        **{**info.__dict__, "frame_rate": Fraction(30000, 1001), "duration": Fraction("10.076733")}
+    )
+    root = _root(blank.build_blank(video, rounded))
+    assert parse_time(root.find(".//sequence").get("duration")) == 302 * Fraction(1001, 30000)
+    assert parse_time(root.find(".//asset").get("duration")) >= parse_time(
+        root.find(".//sequence").get("duration")
+    )
+
+
+def test_portrait_video_gets_a_portrait_project(projects_dir):
+    import subprocess
+
+    src = write_video(FFMPEG, projects_dir / "src.mp4", frames(3.0, moving=None, cut_at=None))
+    out = projects_dir / "縦.mp4"
+    subprocess.run(  # noqa: S603
+        [FFMPEG, "-y", "-loglevel", "error", "-display_rotation", "90", "-i", str(src)]
+        + ["-c", "copy", str(out)],
+        check=True,
+        capture_output=True,
+    )
+    info = probe.probe(out)
+    assert (info.width, info.height) == (90, 160)
+    root = _root(blank.build_blank(out, info))
+    fmt = root.find(".//format")
+    assert (fmt.get("width"), fmt.get("height")) == ("90", "160")
+
+
+def test_video_with_audio_is_valid(projects_dir, dtd_validator):
+    from audio_helpers import synth, write_wav
+
+    wav = write_wav(projects_dir / "a.wav", synth(4.0, impacts=((1.0, 0.5),), cheer=None))
+    path = write_video(
+        FFMPEG, projects_dir / "音あり.mp4", frames(4.0, moving=None, cut_at=None), wav
+    )
+    info = probe.probe(path)
+    assert info.has_audio and info.audio_rate > 0
+    out = service.create_base_project_file(str(path))["output"]
+    dtd_validator(projects_dir / out, "1.15")
+    asset = _root((projects_dir / out).read_bytes()).find(".//asset")
+    assert asset.get("hasAudio") == "1" and asset.get("audioRate") == str(info.audio_rate)

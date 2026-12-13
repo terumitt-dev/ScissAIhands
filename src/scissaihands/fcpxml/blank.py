@@ -18,20 +18,19 @@ from .timecode import format_time
 
 VERSION = "1.15"
 # FCP の標準のフレームレート。平均値がどれかに近ければそろえる (可変フレームレート対策)
-STANDARD_RATES = tuple(
-    Fraction(n, d)
-    for n, d in (
-        (24000, 1001),
-        (24, 1),
-        (25, 1),
-        (30000, 1001),
-        (30, 1),
-        (50, 1),
-        (60000, 1001),
-        (60, 1),
-    )
-)
+RATE_NAMES = {  # フレームレート → FCP の標準の名前に使う印
+    Fraction(24000, 1001): "2398",
+    Fraction(24): "24",
+    Fraction(25): "25",
+    Fraction(30000, 1001): "2997",
+    Fraction(30): "30",
+    Fraction(50): "50",
+    Fraction(60000, 1001): "5994",
+    Fraction(60): "60",
+}
+STANDARD_RATES = tuple(RATE_NAMES)
 _TOLERANCE = Fraction(2, 100)
+_ROUNDING = Fraction(1, 1000)  # フレーム数に足す余裕 (フレームの 1000 分の 1)
 MAX_NAME = 120
 
 
@@ -48,16 +47,7 @@ def project_frame_rate(rate: Fraction) -> Fraction:
 
 def _format_name(height: int, rate: Fraction) -> str | None:
     """FCP の標準の名前 (例 FFVideoFormat720p2997)。標準の組み合わせでないときは付けない。"""
-    suffix = {
-        Fraction(24000, 1001): "2398",
-        Fraction(24): "24",
-        Fraction(25): "25",
-        Fraction(30000, 1001): "2997",
-        Fraction(30): "30",
-        Fraction(50): "50",
-        Fraction(60000, 1001): "5994",
-        Fraction(60): "60",
-    }.get(rate)
+    suffix = RATE_NAMES.get(rate)
     if suffix is None or height not in (720, 1080, 2160):
         return None
     return f"FFVideoFormat{height}p{suffix}"
@@ -67,7 +57,8 @@ def build_blank(media: Path, info: MediaInfo, name: str | None = None) -> bytes:
     """素材 1 本のプロジェクトの FCPXML を、バイト列で返す。"""
     rate = project_frame_rate(info.frame_rate)
     frame = 1 / rate  # 1 フレームの長さ (秒)
-    frames = math.floor(info.duration / frame)
+    # ffprobe の長さは小数 (6 桁) に丸められているので、わずかな不足で最後の 1 フレームを失わない
+    frames = math.floor(info.duration / frame + _ROUNDING)
     if frames < 1:
         raise FcpAssistError("動画が短すぎます (1 フレームもありません)。")
     length = frames * frame
@@ -93,7 +84,7 @@ def build_blank(media: Path, info: MediaInfo, name: str | None = None) -> bytes:
         id="r2",
         name=title,
         start=format_time(info.start),
-        duration=format_time(info.duration),
+        duration=format_time(max(info.duration, length)),
         hasVideo="1",
         format="r1",
         videoSources="1",

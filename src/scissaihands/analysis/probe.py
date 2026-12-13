@@ -64,6 +64,17 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _quarter_turn(video: dict[str, Any]) -> bool:
+    """映像が 90 度か 270 度回して表示される (縦撮りなど) か。"""
+    values = [(video.get("tags") or {}).get("rotate")]
+    values += [d.get("rotation") for d in video.get("side_data_list") or [] if isinstance(d, dict)]
+    for value in values:
+        number = _fraction(value) if value is not None else None
+        if number is not None and number % 180 == 90:
+            return True
+    return False
+
+
 def probe(media: Path) -> MediaInfo:
     demuxer = MEDIA_DEMUXERS.get(media.suffix.lower())
     if demuxer is None:
@@ -80,7 +91,7 @@ def probe(media: Path) -> MediaInfo:
         "json",
         "-show_entries",
         "format=duration,start_time:stream=codec_type,width,height,avg_frame_rate,r_frame_rate,"
-        "sample_rate,channels",
+        "sample_rate,channels:stream_side_data=rotation:stream_tags=rotate",
         str(media),
     ]
     try:
@@ -113,6 +124,8 @@ def probe(media: Path) -> MediaInfo:
     width, height = _int(video.get("width")), _int(video.get("height"))
     if rate <= 0 or width <= 0 or height <= 0:
         raise FcpAssistError("映像の大きさかフレームレートを読めませんでした。")
+    if _quarter_turn(video):  # スマホの縦撮りなど。見える向きの大きさにする
+        width, height = height, width
     return MediaInfo(
         duration=duration,
         start=_fraction(fmt.get("start_time")) or Fraction(0),
