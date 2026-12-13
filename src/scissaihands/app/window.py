@@ -85,7 +85,17 @@ class _HabitsJob(_Job):
         self.paths = list(paths)
 
     def work(self) -> dict[str, Any]:
-        return service.analyze_habits_files([str(p) for p in self.paths], "癖")
+        # ドロップのあとに、消えたり移されたりしたものは、飛ばして続ける
+        present = [p for p in self.paths if p.exists()]
+        gone = [p.name for p in self.paths if not p.exists()]
+        if not present:
+            raise FcpAssistError(
+                "ドロップした過去の編集が、見つかりません。",
+                hint="ファイルが移動・削除されていないか確認して、もう一度ドロップしてください。",
+            )
+        result = service.analyze_habits_files([str(p) for p in present], "癖")
+        result["skipped"] = [*result["skipped"], *(f"{name}: 見つかりません" for name in gone)]
+        return result
 
 
 class DropZone(QFrame):
@@ -147,6 +157,7 @@ class MainWindow(QMainWindow):
         self.store = store
         self.source: Path | None = None
         self.past_files: list[Path] = []  # 癖の学習に使う、過去の編集 (ドロップされたもの)
+        self._past_real: set[Path] = set()  # 上のものの、実体のパス (同じファイルを重ねない)
         self._job: _Job | None = None  # 実行中の解析 (1 つだけ)
         self.setWindowTitle(TITLE)
         self.resize(980, 720)
@@ -183,10 +194,13 @@ class MainWindow(QMainWindow):
         self.run.setEnabled(False)
         self.learn = QPushButton("癖を学習する")
         self.learn.setEnabled(False)
+        self.clear_past = QPushButton("過去の編集を空にする")
+        self.clear_past.setEnabled(False)
         self.open_folder = QPushButton("保存先を開く")
         self.change_folder = QPushButton("保存先を変更…")
         actions.addWidget(self.run)
         actions.addWidget(self.learn)
+        actions.addWidget(self.clear_past)
         actions.addWidget(self.open_folder)
         actions.addWidget(self.change_folder)
         actions.addStretch(1)
@@ -205,6 +219,7 @@ class MainWindow(QMainWindow):
         self.video.dropped.connect(lambda paths: self._accept(self.video, paths, logic.SOURCE))
         self.run.clicked.connect(self._start)
         self.learn.clicked.connect(self._start_learning)
+        self.clear_past.clicked.connect(self._clear_past)
         self.open_folder.clicked.connect(self._open_workspace)
         self.change_folder.clicked.connect(self.choose_workspace)
         self._refresh()
@@ -222,6 +237,7 @@ class MainWindow(QMainWindow):
         ready = not busy and self.workspace is not None
         self.run.setEnabled(ready and self.source is not None)
         self.learn.setEnabled(ready and bool(self.past_files))
+        self.clear_past.setEnabled(not busy and bool(self.past_files))
 
     def choose_workspace(self) -> None:
         """結果の保存先を、利用者に選んでもらう。選んだ場所は覚えておく。"""
@@ -258,7 +274,12 @@ class MainWindow(QMainWindow):
                 self._refresh()
         else:  # 過去の編集は、いくつでも足せる (同じものは、重ねない)
             for item in accepted:
-                if item.path not in self.past_files:
+                try:
+                    real = item.path.resolve(strict=True)  # リンク経由でも、同じ実体は 1 本
+                except (OSError, RuntimeError):
+                    continue
+                if real not in self._past_real:
+                    self._past_real.add(real)
                     self.past_files.append(item.path)
             self._refresh()
 
@@ -273,6 +294,15 @@ class MainWindow(QMainWindow):
         self._job = job
         self._refresh()
         self.pool.start(job)
+
+    def _clear_past(self) -> None:
+        """学習に使う過去の編集の一覧を、空にする (誤ってドロップしたとき)。"""
+        if self._job is not None:
+            return
+        self.past_files.clear()
+        self._past_real.clear()
+        self.past.files.clear()
+        self._refresh()
 
     def _start_learning(self) -> None:
         if not self.past_files or self.workspace is None or self._job is not None:

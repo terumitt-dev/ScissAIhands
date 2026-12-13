@@ -383,3 +383,63 @@ def test_without_a_workspace_learning_cannot_start(qapp, past_files):
     w._start_learning()
     assert w._job is None
     w.close()
+
+
+# --- レビュー指摘: 同じ実体の重複 / 消えたファイル / 一覧を空にする -----------------------------
+
+
+def test_the_same_file_dropped_through_a_symlink_is_counted_once(win, past_files, tmp_path):
+    link = tmp_path / "link.fcpxml"
+    link.symlink_to(past_files[0])
+    win.past.dropEvent(_Drop([past_files[0]]))
+    win.past.dropEvent(_Drop([link]))
+    assert win.past_files == [past_files[0]]  # 実体が同じものは、1 本だけ
+
+
+def test_a_file_that_vanished_after_the_drop_is_skipped_and_the_rest_are_counted(
+    win, past_files, qapp
+):
+    win.past.dropEvent(_Drop(past_files))
+    past_files[0].unlink()
+    win.learn.click()
+    QThreadPool.globalInstance().waitForDone(60000)
+    qapp.processEvents()
+    text = win.result.toPlainText()
+    assert "事実を数えました" in text and f"{past_files[0].name}: 見つかりません" in text
+
+
+def test_if_every_dropped_file_vanished_it_says_so_clearly(win, past_files, qapp):
+    win.past.dropEvent(_Drop(past_files))
+    for path in past_files:
+        path.unlink()
+    win.learn.click()
+    QThreadPool.globalInstance().waitForDone(60000)
+    qapp.processEvents()
+    assert "見つかりません" in win.result.toPlainText() and win.learn.isEnabled()
+
+
+def test_the_past_list_can_be_emptied_and_filled_again(win, past_files):
+    win.past.dropEvent(_Drop(past_files))
+    assert win.clear_past.isEnabled()
+    win.clear_past.click()
+    assert win.past_files == [] and win.past.files.count() == 0
+    assert not win.learn.isEnabled() and not win.clear_past.isEnabled()
+    win.past.dropEvent(_Drop(past_files))  # 空にしたあとは、同じファイルを、また足せる
+    assert win.past_files == past_files
+
+
+def test_the_list_cannot_be_emptied_while_counting(win, past_files, monkeypatch, qapp):
+    import threading
+
+    gate = threading.Event()
+    monkeypatch.setattr(
+        window.service, "analyze_habits_files", lambda paths, name=None: gate.wait(30) and {}
+    )
+    win.past.dropEvent(_Drop(past_files))
+    win.learn.click()
+    assert not win.clear_past.isEnabled()
+    win._clear_past()
+    assert win.past_files == past_files  # 数えている間は、空にならない
+    gate.set()
+    QThreadPool.globalInstance().waitForDone(30000)
+    qapp.processEvents()
