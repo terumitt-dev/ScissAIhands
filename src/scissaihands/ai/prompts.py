@@ -17,7 +17,7 @@ RULES = """あなたは、動画編集のアシスタントです。素材の動
 返すのは、指定された形の JSON だけです。説明の文章は、reason に書きます。
 
 【守ること】
-- 時刻は、すべて「動画ファイルの先頭からの秒」です (理解メモの時刻と同じ)。
+- 時刻は、すべて「動画ファイルの先頭からの秒」です (理解メモの時刻と同じ)。理解メモが調べた範囲は analyzed_range で、その外の時刻は、使いません。
 - 動画は、見ていません。理解メモの数値と声の文字だけが根拠です。確信のない見せ場は、reason に「要確認」と書いてください。
 - cuts (粗編集) は、必要なところだけを残します。連続した動きの途中では切らず、投球や動きの少し前から始め、動きが終わるまで残します。
   見せ場が 1 つなら、cuts は 1 か所で構いません。投球を待つだけの場面は、短く詰めます。
@@ -38,11 +38,27 @@ def _clip(text: str, limit: int = MAX_TEXT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def analyzed_window(notes: dict[str, Any]) -> tuple[float, float] | None:
+    """理解メモが調べた範囲 (開始, 終わり)。動画ファイルの先頭からの秒。分からなければ None。
+
+    途中の区間だけを調べたメモ (--start / --duration) では、時刻は、動画ファイルの先頭からの秒で、
+    開始位置が足されている。
+    """
+    analyzed = notes.get("analyzed", {})
+    try:
+        start = float(analyzed.get("start", 0))
+        length = float(analyzed["seconds"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return start, start + length
+
+
 def compact_notes(notes: dict[str, Any]) -> dict[str, Any]:
     """理解メモから、プランを考えるのに必要な数値と声の文字だけを取り出す (パスは入れない)。"""
     speech = notes.get("speech", {})
+    window = analyzed_window(notes)
     return {
-        "length_seconds": notes.get("analyzed", {}).get("seconds"),
+        "analyzed_range": {"from": window[0], "to": window[1]} if window else None,
         "recorded_at": notes.get("recorded_at"),
         "audio_peaks": [
             {"at": p.get("peak"), "strength_db": p.get("score_db"), "rank": p.get("rank")}

@@ -353,7 +353,7 @@ def test_the_saved_proposal_can_be_built_after_approval(projects_dir, notes_file
             {**GOOD_REPLY, "telops": [{"time": 1, "text": "a", "template": 99, "reason": "r"}]},
             "テンプレート",
         ),
-        ({**GOOD_REPLY, "cuts": [{"start": 10, "end": 900, "reason": "r"}]}, "長さを超える"),
+        ({**GOOD_REPLY, "cuts": [{"start": 10, "end": 900, "reason": "r"}]}, "範囲の外"),
         ({**GOOD_REPLY, "outro": {"source": "/etc/passwd"}}, "決めさせていない"),
         ({**GOOD_REPLY, "clip_index": 3}, "決めさせていない"),
         ({**GOOD_REPLY, "cuts": [{"start": 9, "end": 5, "reason": "r"}]}, "end"),
@@ -456,3 +456,86 @@ def test_the_schema_does_not_let_the_ai_choose_paths_or_the_closing():
         for v in props["telops"]["items"].values()
         if isinstance(v, dict) and v.get("type") == "object"
     )
+
+
+# --- レビュー指摘: AI の返答の型 / 途中の区間のメモ / 範囲の検査 ---------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"slowmo": "x"},
+        {"slowmo": [1]},
+        {"slowmo": None},
+        {"zoom": None},
+        {"cuts": "x"},
+        {"cuts": [[1, 2]]},
+        {"telops": {"a": 1}},
+        {"telops": ["x"]},
+        {"intro": "x"},
+        {"intro": [1]},
+    ],
+)
+def test_a_reply_with_wrong_types_is_a_clear_error_not_a_crash(projects_dir, notes_file, fake, bad):
+    fake.reply({**GOOD_REPLY, **bad})
+    before = sorted(p.name for p in projects_dir.iterdir())
+    with pytest.raises(FcpAssistError):
+        service.propose_plan_file(notes_file, template_sources=TEMPLATES)
+    assert sorted(p.name for p in projects_dir.iterdir()) == before
+
+
+def _partial_notes(projects_dir, start="60.000", seconds=20.0):
+    notes = {**NOTES, "analyzed": {"start": start, "seconds": seconds}}
+    (projects_dir / "part.notes.json").write_text(json.dumps(notes, ensure_ascii=False))
+    return "part.notes.json"
+
+
+def test_a_note_for_a_middle_part_of_the_video_accepts_times_inside_that_part(projects_dir, fake):
+    """understand --start 60 --duration 20 のメモ: 正しい案は、60〜80 秒の中。"""
+    name = _partial_notes(projects_dir)
+    fake.reply(
+        {
+            **GOOD_REPLY,
+            "cuts": [{"start": 65, "end": 75, "reason": "r"}],
+            "slowmo": [{"start": 68, "end": 69, "reason": "r"}],
+            "telops": [{"time": 70, "text": "a", "template": 1, "duration": 1, "reason": "案"}],
+        }
+    )
+    result = service.propose_plan_file(name, template_sources=TEMPLATES)
+    assert result["sent"] is True
+
+
+@pytest.mark.parametrize(
+    "cuts",
+    [
+        [{"start": 10, "end": 20, "reason": "r"}],  # 調べた範囲の前
+        [{"start": 85, "end": 95, "reason": "r"}],  # 後ろ
+        [{"start": 55, "end": 70, "reason": "r"}],  # 前にはみ出す
+    ],
+)
+def test_times_outside_the_analysed_part_are_refused(projects_dir, fake, cuts):
+    name = _partial_notes(projects_dir)
+    fake.reply({**GOOD_REPLY, "cuts": cuts, "slowmo": [], "telops": []})
+    with pytest.raises(FcpAssistError, match="範囲の外"):
+        service.propose_plan_file(name, template_sources=TEMPLATES)
+
+
+def test_the_end_of_a_telop_is_checked_too(projects_dir, notes_file, fake):
+    """表示の終わり (開始 + 長さ) も、調べた範囲の中。"""
+    fake.reply(
+        {
+            **GOOD_REPLY,
+            "telops": [{"time": 40.5, "text": "a", "template": 1, "duration": 30, "reason": "案"}],
+        }
+    )
+    with pytest.raises(FcpAssistError, match="範囲の外"):
+        service.propose_plan_file(notes_file, template_sources=TEMPLATES)
+
+
+def test_the_prompt_tells_the_ai_which_part_of_the_video_was_analysed():
+    notes = {**NOTES, "analyzed": {"start": "60.000", "seconds": 20.0}}
+    assert prompts.analyzed_window(notes) == (60.0, 80.0)
+    assert prompts.compact_notes(notes)["analyzed_range"] == {"from": 60.0, "to": 80.0}
+    assert prompts.analyzed_window({"analyzed": {}}) is None and prompts.analyzed_window({}) is None
+    assert prompts.analyzed_window({"analyzed": {"start": "x", "seconds": 5}}) is None
+    assert "analyzed_range" in prompts.RULES

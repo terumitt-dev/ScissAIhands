@@ -1,5 +1,9 @@
 """Claude Code を、道具なしで呼んで、決まった形の JSON を返させる。
 
+動作を確かめた版: Claude Code 2.1.332 (--tools / --permission-prompts / --json-schema など)。
+知らないオプションは、Claude Code がエラーにするので、版が変わって使えなくなったときは、
+黙って安全でなくなるのではなく、失敗として気づける。
+
 - 道具 (ファイル・実行・ネット) は、すべて無効 (--tools "")。設定・MCP・スキルも読まない。
 - 許可を求められる操作は、誰も答えず、拒否になる (--permission-prompts none)。
 - 依頼の文章は、標準入力 (権限 0600 の一時ファイル) で渡す (ps に残さない)。
@@ -121,9 +125,8 @@ def _parse(raw: str) -> tuple[dict[str, Any], float | None]:
             "Claude Code が、決まった形の答えを返しませんでした。", hint="もう一度試してください。"
         )
     cost = outer.get("total_cost_usd")
-    return data, float(cost) if isinstance(cost, (int, float)) and not isinstance(
-        cost, bool
-    ) else None
+    is_number = isinstance(cost, (int, float)) and not isinstance(cost, bool)
+    return data, (float(cost) if is_number else None)
 
 
 def run_claude(

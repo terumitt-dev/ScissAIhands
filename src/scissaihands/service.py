@@ -1302,19 +1302,34 @@ DURATION_SLACK_S = 1.0  # 理解メモの長さより、これだけ超えた時
 
 
 def _plan_from_ai(
-    data: dict[str, Any], *, templates: int, length_s: float | None, outro_source: str | None
+    data: dict[str, Any],
+    *,
+    templates: int,
+    window: tuple[float, float] | None,
+    outro_source: str | None,
 ) -> dict[str, Any]:
-    """AI の返答 (スキーマに合うはずの JSON) を、プランにする。信用せず、ここで検査する。"""
+    """AI の返答 (スキーマに合うはずの JSON) を、プランにする。信用せず、ここで検査する。
+
+    window は、理解メモが調べた範囲 (開始, 終わり。動画ファイルの先頭からの秒)。
+    """
     unexpected = sorted(set(data) - _AI_PLAN_KEYS)
     if unexpected:  # 締め・素材の位置など、AI に決めさせない項目が混ざっていたら、断る
         raise FcpAssistError(
             f"AI が、決めさせていない項目を返しました: {', '.join(unexpected)}",
             hint="もう一度試してください。",
         )
+    for key in ("cuts", "slowmo", "zoom", "telops"):  # 型が違う返答は、検査の前に断る
+        items = data.get(key)
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise FcpAssistError(
+                f"AI の返答の形が不正です ({key} が、{{ ... }} の配列ではありません)。",
+                hint="もう一度試してください。",
+            )
+    if "intro" in data and data["intro"] is not None and not isinstance(data["intro"], dict):
+        raise FcpAssistError("AI の返答の形が不正です (intro)。", hint="もう一度試してください。")
     plan_data: dict[str, Any] = {"schema_version": 1, **data}
-    if plan_data.get("slowmo"):
-        for item in plan_data["slowmo"]:
-            item.setdefault("speed", 50)  # 標準は 50%
+    for item in plan_data["slowmo"]:
+        item.setdefault("speed", 50)  # 標準は 50%
     if not plan_data.get("intro"):
         plan_data.pop("intro", None)
     if outro_source:  # 締めは、AI には決めさせない (パスを作らせない)
@@ -1327,18 +1342,17 @@ def _plan_from_ai(
                 f"AI が、一覧にないテンプレート ({index}) を選びました。",
                 hint="もう一度試すか、テンプレートの一覧 (過去の FCPXML) を確かめてください。",
             )
-    if length_s is not None:
-        limit = length_s + DURATION_SLACK_S
-        times = (
-            [c.end for c in parsed.cuts]
-            + [s_.end for s_ in parsed.slowmo]
-            + [z.end for z in parsed.zoom]
-            + [t.time for t in parsed.telops]
-        )
-        if any(float(t) > limit for t in times):
+    if window is not None:
+        low, high = window[0] - DURATION_SLACK_S, window[1] + DURATION_SLACK_S
+        times = [t for c in parsed.cuts for t in (c.start, c.end)]
+        times += [t for s_ in parsed.slowmo for t in (s_.start, s_.end)]
+        times += [t for z in parsed.zoom for t in (z.start, z.end)]
+        times += [t.time for t in parsed.telops]
+        times += [t.time + (t.duration or 0) for t in parsed.telops]
+        if any(not low <= float(t) <= high for t in times):
             raise FcpAssistError(
-                "AI が、動画の長さを超える時刻を返しました。",
-                hint=f"動画は約 {length_s:g} 秒です。もう一度試してください。",
+                "AI が、調べた範囲の外の時刻を返しました。",
+                hint=f"調べたのは、動画の {window[0]:g}〜{window[1]:g} 秒です。もう一度試して。",
             )
     return plan_data
 
@@ -1392,11 +1406,10 @@ def propose_plan_file(
     if not send:
         return {"sent": False, "prompt": prompt, "chars": len(prompt), "backend": backend}
     result = ai_runner.run_structured(backend, prompt, PLAN_SCHEMA)
-    length = notes.get("analyzed", {}).get("seconds")
     plan_data = _plan_from_ai(
         result.data,
         templates=len(templates),
-        length_s=float(length) if isinstance(length, (int, float)) else None,
+        window=ai_prompts.analyzed_window(notes),
         outro_source=outro_source,
     )
     saved = save_plan_file(plan_data, name or "AI案")
