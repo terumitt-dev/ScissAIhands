@@ -631,3 +631,37 @@ def test_storyline_titles_are_classified_by_their_position(projects_dir):
 
     titles = _titles_by_text(_facts_for(projects_dir, add))
     assert titles["導入のように"]["zone"] == "opening"  # 5 秒より前に始まる
+
+
+# --- レビュー指摘: 逆再生と止まった画像は、スローに数えない -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("points", "kind", "speed"),
+    [
+        ([("0s", "10s"), ("5s", "0s")], "reverse", -200.0),  # 2 倍速の逆再生
+        ([("0s", "5s"), ("5s", "0s")], "reverse", -100.0),  # 通常速度の逆再生
+        ([("0s", "2s"), ("5s", "0s")], "reverse", -40.0),  # 逆再生のスロー
+        ([("0s", "3s"), ("5s", "3s")], "freeze", 0.0),  # 止まった画像
+    ],
+)
+def test_reverse_and_freeze_are_not_slowmo(points, kind, speed):
+    info = habits._speed_info(_used(points, "0s", "5s"))  # noqa: SLF001
+    assert info == {"speed_percent": speed, "ramp": False, "kind": kind}
+
+
+def test_forward_then_backward_is_a_ramp_not_a_slowmo():
+    info = habits._speed_info(_used([("0s", "0s"), ("2s", "2s"), ("5s", "0s")], "0s", "5s"))  # noqa: SLF001
+    assert (
+        info["ramp"] is True and info["kind"] == "ramp" and info["segment_speeds"] == [100.0, -66.7]
+    )
+
+
+def test_the_summary_counts_reverse_and_freeze_separately(projects_dir):
+    reversed_clip = _facts_for(projects_dir, lambda r: _retime(r, [("0s", "60s"), ("60s", "0s")]))
+    frozen = _facts_for(projects_dir, lambda r: _retime(r, [("0s", "3s"), ("60s", "3s")]))
+    summary = habits.summarize([reversed_clip, frozen])
+    slow = summary["slowmo"]
+    assert slow["reverse"] == 1 and slow["freeze"] == 1
+    assert slow["speed_percent"] == [] and slow["share_of_projects"] == 0.0
+    assert slow["per_minute"] == 0.0  # 逆再生や止まった画像は、スローの頻度に入らない

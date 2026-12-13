@@ -44,7 +44,8 @@ def _speed_info(clip: ET.Element, duration: Fraction | None = None) -> dict[str,
     timeMap は素材全体の速度の変化を持つが、クリップが使うのは、その一部 (start から duration
     の長さ。遅くしたあとの時間で) だけ。使っていない部分の速度変化は、数えない。
     ramp: 使っている範囲の中で速度が変わる。平均は意味を持たないので、区間ごとの速度を持つ。
-    kind: slow (100% 未満) / fast (100% 超) / normal / ramp (途中で速度が変わる)。
+    kind: slow (0 より大きく 100% 未満) / fast (100% 超) / normal / ramp (途中で速度が変わる) /
+    reverse (逆再生。速度は負) / freeze (止まった画像)。逆再生と止まった画像は、スローに数えない。
     """
     time_map = clip.find("timeMap")
     if time_map is None:
@@ -82,7 +83,12 @@ def _speed_info(clip: ET.Element, duration: Fraction | None = None) -> dict[str,
         kind = "ramp"  # 平均は意味を持たない (平均が 100% でも、速度変化を使った実績として残す)
     else:
         average = segments[0]
-        kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
+        if average < 0:
+            kind = "reverse"  # 逆再生。速さの大小とは、分けて数える
+        elif average == 0:
+            kind = "freeze"  # 止まった画像 (素材の時間が進まない)
+        else:
+            kind = "normal" if average == 100.0 else ("slow" if average < 100.0 else "fast")
     info: dict[str, Any] = {"speed_percent": average, "ramp": ramp, "kind": kind}
     if ramp:
         info["segment_speeds"] = segments
@@ -347,6 +353,8 @@ def summarize(projects: list[dict[str, Any]]) -> dict[str, Any]:
             "seconds": distribution([Fraction(str(s["seconds"])) for s in slow]),
             "ramps": sum(1 for s in all_speed if s["kind"] == "ramp"),
             "fast_forward": sum(1 for s in all_speed if s["kind"] == "fast"),
+            "reverse": sum(1 for s in all_speed if s["kind"] == "reverse"),
+            "freeze": sum(1 for s in all_speed if s["kind"] == "freeze"),
         },
         "zoom": {
             "share_of_projects": share(lambda p: bool(p["zooms"])),
