@@ -224,6 +224,17 @@ def _apply_one(
             f"{number} 件目: 範囲がクリップの終わりを超えます。",
             hint="範囲を短くするか、1 つのクリップの中に収めてください (またがる範囲は未対応)。",
         )
+    # トランジション (クリップの境目の重なり) にかかる範囲は、分割すると重なりが変わるので扱わない
+    for child in children:
+        if child.tag != "transition":
+            continue
+        t_start = parse_time(child.get("offset", "0s"))
+        t_end = t_start + parse_time(child.get("duration", "0s"))
+        if absolute < t_end and t_start < absolute + span:
+            raise FcpAssistError(
+                f"{number} 件目: 範囲がトランジションにかかっています (未対応)。",
+                hint="トランジションの重なりを避けた範囲を指定してください。",
+            )
     width, height = _frame_size(root, clip, seq)
     start_rect = crop_insets(spec.start_from, width, height)
     end_rect = crop_insets(spec.to, width, height)

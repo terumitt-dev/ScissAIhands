@@ -518,3 +518,45 @@ def test_a_zoom_that_would_shrink_to_nothing_is_refused(projects_dir):
     (projects_dir / "p.json").write_text(json.dumps({**BASE, **data}))
     with pytest.raises(FcpAssistError, match="重なって"):
         service.build_from_plan_file(RAW, "p.json")
+
+
+# --- レビュー指摘: トランジションにかかる範囲 ----------------------------------------------------
+
+
+def _connected_root(projects_dir: Path) -> ET.Element:
+    return _root(
+        projects_dir / "sample_connected.fcpxml"
+    )  # 2 つ目のクリップは 10 秒から、トランジションは 9.5〜10.5 秒
+
+
+def test_zoom_over_a_transition_is_refused_without_changing_anything(projects_dir):
+    root = _connected_root(projects_dir)
+    before = ET.tostring(root)
+    spec = zoom.ZoomSpec(
+        Fraction(51, 5), Fraction(52, 5), zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(2))
+    )
+    with pytest.raises(FcpAssistError, match="トランジションにかかって"):
+        zoom.apply_zoom(root, [spec])
+    assert ET.tostring(root) == before  # 途中まで書き換えない (保存もされない)
+
+
+def test_zoom_away_from_the_transition_is_accepted(projects_dir):
+    root = _connected_root(projects_dir)
+    spec = zoom.ZoomSpec(
+        Fraction(12), Fraction(14), zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(2))
+    )
+    result = zoom.apply_zoom(root, [spec])
+    assert result[0]["seconds"] == 2
+    assert len([c for c in root.find(".//spine") if c.tag == "transition"]) == 1  # 残っている
+
+
+@pytest.mark.parametrize(("start", "end"), [(10.0, 10.2), (10.2, 10.4), (10.4, 10.6)]  # どれも 2 つ目のクリップの中)
+def test_any_overlap_with_the_transition_is_refused(projects_dir, start, end):
+    root = _connected_root(projects_dir)
+    spec = zoom.ZoomSpec(
+        Fraction(str(start)),
+        Fraction(str(end)),
+        zoom.Region(Fraction(1, 2), Fraction(1, 2), Fraction(2)),
+    )
+    with pytest.raises(FcpAssistError):
+        zoom.apply_zoom(root, [spec])
