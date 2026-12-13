@@ -60,6 +60,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="テロップの見た目の元にする、過去の FCPXML。")  # fmt: skip
     build.add_argument("--dry-run", action="store_true", help="適用できるかの確認だけ。")
 
+    habit = sub.add_parser("habits", help="過去の完成版から、編集の事実を数える (癖の学習の材料)。")
+    habit.add_argument("paths", nargs="+", help="過去の完成版の FCPXML。")
+    habit.add_argument("--name", default=None, help="保存するファイルの名前。")
+
     understand = sub.add_parser("understand", help="動画を調べて、理解メモを作る。")
     understand.add_argument("path", help="動画ファイルのパス。")
     understand.add_argument("--no-speech", action="store_true", help="声の文字起こしをしない。")
@@ -87,7 +91,12 @@ def _run_build(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _run_habits(args: argparse.Namespace) -> dict[str, Any]:
+    return service.analyze_habits_files(args.paths, args.name)
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
+    "habits": _run_habits,
     "understand": _run_understand,
     "build": _run_build,
 }

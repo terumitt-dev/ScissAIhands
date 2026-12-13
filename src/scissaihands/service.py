@@ -20,7 +20,7 @@ from .analysis.ffmpeg import (
     stream_pcm,
 )
 from .errors import FcpAssistError
-from .fcpxml import cuts, document, markers, outro, plan, reader, slowmo, titles
+from .fcpxml import cuts, document, habits, markers, outro, plan, reader, slowmo, titles
 from .fcpxml import profile as profiles
 from .fcpxml.timecode import parse_user_time
 from .platform import mac
@@ -1135,3 +1135,60 @@ def build_from_plan_file(
         "取ってください。仕上げは FCP で行います。"
     )
     return result
+
+
+HABITS_SUFFIX = "habits.json"
+MAX_HABIT_FILES = 200
+
+
+def analyze_habits_files(paths: list[str], name: str | None = None) -> dict[str, Any]:
+    """過去の完成版の FCPXML から、編集の事実を数えて、新しい .habits.json に保存する。
+
+    数えるのは、クリップの長さ、スロー、ズーム、タイトル、締めの形。元のファイルは変更しない。
+    結果は、AI が癖を読み取るための材料 (癖そのものの解釈は、ここでは行わない)。
+    """
+    if not isinstance(paths, list) or not paths:
+        raise FcpAssistError(
+            "FCPXML が指定されていません。", hint="完成版の FCPXML を 1 つ以上、指定してください。"
+        )
+    if len(paths) > MAX_HABIT_FILES:
+        raise FcpAssistError(
+            f"ファイルが多すぎます ({len(paths)} 個)。", hint=f"{MAX_HABIT_FILES} 個までです。"
+        )
+    root_dir = allowed_root()
+    facts: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for number, path in enumerate(paths, start=1):
+        file_path, _ = resolve_fcpxml_file(path, root_dir)  # 許可の外は、ここで断る
+        try:
+            found, reasons = habits.extract_all(document.load(file_path).root)
+        except FcpAssistError as exc:  # 1 つの失敗で、全体を止めない (理由は返す)
+            skipped.append(f"{number} 番目: {exc.message}")
+            continue
+        facts += found
+        skipped += [f"{number} 番目の {reason}" for reason in reasons]
+    if not facts:
+        raise FcpAssistError(
+            "数えられるプロジェクトがありませんでした。",
+            hint="; ".join(skipped) or "クリップが並んだ完成版を指定してください。",
+        )
+    summary = habits.summarize(facts)
+    report = {"schema_version": habits.SCHEMA_VERSION, "summary": summary, "projects": facts}
+    data = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+    stem = re.sub(r"[^\w\-]+", "_", name or "habits", flags=re.UNICODE).strip("._") or "habits"
+    names = [f"{stem}.{HABITS_SUFFIX}"] + [f"{stem}.habits-{n}.json" for n in range(2, 100)]
+    for candidate in names:
+        try:
+            write_new_file(root_dir / candidate, data)
+        except FileExistsError:
+            continue
+        except OSError:
+            raise FcpAssistError(
+                "癖の集計を保存できませんでした。",
+                hint=f"{root_dir.name} フォルダの書き込み権限と空き容量を確認してください。",
+            ) from None
+        return {"saved_to": candidate, "summary": summary, "skipped": skipped}
+    raise FcpAssistError(
+        "癖の集計の保存名の空きが見つかりません。",
+        hint="許可フォルダ内の古い *.habits*.json を整理してください。",
+    )

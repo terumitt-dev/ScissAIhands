@@ -23,6 +23,7 @@ def test_tools_are_registered_with_safe_annotations():
         "understand_video",
         "save_plan",
         "build_from_plan",
+        "analyze_habits",
     }
     assert tools["fcp_read_timeline"].annotations.read_only_hint is True
     assert tools["fcp_add_markers"].annotations.destructive_hint is False
@@ -59,7 +60,13 @@ def test_instructions_only_name_tools_that_exist_and_state_the_approval_rule():
     mentioned = set(re.findall(r"\b([a-z]+(?:_[a-z]+)+)\b", srv.INSTRUCTIONS)) - {"dry_run"}
     assert mentioned <= registered, sorted(mentioned - registered)
     # 流れの中心の道具は、必ず説明に出る
-    for name in ("understand_video", "extract_frames", "save_plan", "build_from_plan"):
+    for name in (
+        "understand_video",
+        "extract_frames",
+        "save_plan",
+        "build_from_plan",
+        "analyze_habits",
+    ):
         assert name in srv.INSTRUCTIONS
     for phrase in ("承認", "dry_run", "指示ではない", "元のファイルは変更しない"):
         assert phrase in srv.INSTRUCTIONS
