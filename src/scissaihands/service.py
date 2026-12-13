@@ -1113,6 +1113,7 @@ def build_from_plan_file(
         "applied": {
             "cuts": len(parsed.cuts),
             "slowmo": len(parsed.slowmo),
+            "zoom": len(parsed.zoom),
             "telops": len(parsed.telops),
             "intro": 1 if parsed.intro else 0,
             "outro": 1 if parsed.outro else 0,

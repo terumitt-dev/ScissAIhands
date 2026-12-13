@@ -353,8 +353,9 @@ def add_titles(
                 f"{number} 件目: 「{parent.tag}」の上にはタイトルを付けられません (未対応)。",
                 hint="映像のあるクリップの上の時刻を指定してください。",
             )
-        # クリップの終わりを超える長さは、終わりで切る (切れ目で別のカットに残らないように)
-        end = parse_time(parent.get("offset", "0s")) + item_duration(root, parent)
+        # 長さは、同じ場面が途切れずに続く終わりで切る。別のカット (素材が飛ぶ所) には残さない。
+        # ズームやスローで分割されただけの所 (同じ素材の続き) は、またいで延ばす
+        end = _scene_end(root, items, parent)
         duration = min(snap_to_frame(duration, fd) or fd, end - absolute)
         plans.append((parent, request, template, absolute, duration))
 
@@ -393,6 +394,53 @@ def _find_parent(
         if absolute < offset + item_duration(root, item):
             return item
     return None
+
+
+def _media_range(root: ET.Element, clip: ET.Element) -> tuple[Fraction, Fraction] | None:
+    """クリップが映している素材の時間の範囲 (始め, 終わり)。速度変更は、timeMap で換算する。"""
+    start = parse_time(clip.get("start", "0s"))
+    end = start + item_duration(root, clip)
+    time_map = clip.find("timeMap")
+    if time_map is None:
+        return start, end
+    points = time_map.findall("timept")
+    if len(points) != 2:  # 2 点より複雑な速度変更は、つながりを判定しない (切る側に倒す)
+        return None
+    (t0, v0), (t1, v1) = (
+        (parse_time(p.get("time", "0s")), parse_time(p.get("value", "0s"))) for p in points
+    )
+    if t1 == t0:
+        return None
+
+    def value(t: Fraction) -> Fraction:
+        return v0 + (t - t0) * (v1 - v0) / (t1 - t0)
+
+    return value(start), value(end)
+
+
+def _scene_end(root: ET.Element, items: list[ET.Element], parent: ET.Element) -> Fraction:
+    """parent から続く、同じ場面の終わり (タイムラインの時間)。
+
+    次のクリップが、同じ素材の、途切れず続く所なら、そのクリップの終わりまで延ばす。
+    素材が飛ぶ (粗編集の継ぎ目) ところや、別の素材・空白では、そこで止める。
+    """
+    end = parse_time(parent.get("offset", "0s")) + item_duration(root, parent)
+    if parent.tag != "asset-clip":
+        return end
+    current = parent
+    for later in items[items.index(parent) + 1 :]:
+        if (
+            later.tag != "asset-clip"
+            or later.get("ref") != current.get("ref")
+            or parse_time(later.get("offset", "0s")) != end
+        ):
+            break
+        a, b = _media_range(root, current), _media_range(root, later)
+        if a is None or b is None or a[1] != b[0]:
+            break
+        end = parse_time(later.get("offset", "0s")) + item_duration(root, later)
+        current = later
+    return end
 
 
 Busy = tuple[

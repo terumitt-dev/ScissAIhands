@@ -10,6 +10,7 @@
       "clip_index": 0,                  (省略可。素材の動画を使っているクリップの位置)
       "cuts":    [{"start": 10, "end": 18.5, "reason": "打球音"}],
       "slowmo":  [{"start": 12.3, "end": 13.1, "speed": 50, "reason": "打球"}],
+      "zoom":    [{"start": 15, "end": 17, "to": {"x": 0.7, "y": 0.4, "scale": 1.5}}],
       "telops":  [{"time": 12.5, "text": "ナイス！", "duration": 1.2, "template": 0}]
     }
 
@@ -20,13 +21,14 @@ reason はプランを人が読むための説明で、編集には使わない�
 from __future__ import annotations
 
 import math
+import re
 import xml.etree.ElementTree as ET  # noqa: S405
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
 from ..errors import FcpAssistError
-from . import cuts, outro, slowmo, titles
+from . import cuts, outro, slowmo, titles, zoom
 from .timecode import format_time, parse_time, parse_user_time, snap_to_frame
 from .timeline import (
     SequenceInfo,
@@ -39,13 +41,15 @@ from .timeline import (
 SCHEMA_VERSION = 1
 MAX_CUTS = 200
 MAX_SLOWMO = 100
+MAX_ZOOM = 100
 MAX_TELOPS = 400
 MAX_REASON_LENGTH = 200
 MAX_TITLE_LENGTH = 120
 _TOP_KEYS = frozenset(
-    {"schema_version", "title", "clip_index", "cuts", "slowmo", "telops", "intro", "outro"}
+    {"schema_version", "title", "clip_index", "cuts", "slowmo", "zoom", "telops", "intro", "outro"}
 )
 MAX_SOURCE_LENGTH = 1024
+_PLAIN_DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 MAX_LINES = 5
 
 
@@ -61,6 +65,17 @@ class Slow:
     start: Fraction
     end: Fraction
     speed: Fraction
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Zoom:
+    """ズーム・パン。to は寄り先 (中心 x, y: 0〜1 と倍率)、from は寄る前 (省略は画面全体)。"""
+
+    start: Fraction
+    end: Fraction
+    to: zoom.Region
+    start_from: zoom.Region = zoom.FULL
     reason: str = ""
 
 
@@ -101,6 +116,7 @@ class Plan:
     clip_index: int = 0
     cuts: list[Cut] = field(default_factory=list)
     slowmo: list[Slow] = field(default_factory=list)
+    zoom: list[Zoom] = field(default_factory=list)
     telops: list[Telop] = field(default_factory=list)
     intro: Intro | None = None
     outro: Outro | None = None
@@ -193,6 +209,23 @@ def parse_plan(data: Any) -> Plan:
         speed = slowmo.speed_from_percent(item.get("speed", 50))  # 省略は標準の 50%
         parsed_slow.append(Slow(start, end, speed, _reason(item, where)))
 
+    parsed_zoom: list[Zoom] = []
+    for n, item in enumerate(_items(data, "zoom", MAX_ZOOM), start=1):
+        where = f" zoom {n} 件目"
+        _no_unknown(item, frozenset({"start", "end", "to", "from", "reason"}), where)
+        if "start" not in item or "end" not in item or "to" not in item:
+            raise _fail(
+                where, "start・end・to が必要です。", '"to": {"x": 0.7, "y": 0.4, "scale": 1.5}'
+            )
+        start, end = _seconds(item["start"], where), _seconds(item["end"], where)
+        if end <= start:
+            raise _fail(where, "end が start より後ではありません。", "end を大きくしてください。")
+        target = _region(item["to"], where + " (to)")
+        origin = (
+            _region(item["from"], where + " (from)") if item.get("from") is not None else zoom.FULL
+        )
+        parsed_zoom.append(Zoom(start, end, target, origin, _reason(item, where)))
+
     parsed_telops: list[Telop] = []
     for n, item in enumerate(_items(data, "telops", MAX_TELOPS), start=1):
         where = f" telops {n} 件目"
@@ -227,10 +260,40 @@ def parse_plan(data: Any) -> Plan:
         clip_index,
         parsed_cuts,
         parsed_slow,
+        parsed_zoom,
         parsed_telops,
         _parse_intro(data.get("intro")),
         _parse_outro(data.get("outro")),
     )
+
+
+def _region(value: Any, where: str) -> zoom.Region:
+    """{"x": 0.7, "y": 0.4, "scale": 1.5} を検査する。x と y の省略は中心。"""
+    if not isinstance(value, dict):
+        raise _fail(where, "形式が不正です。", '{"x": 0.7, "y": 0.4, "scale": 1.5} の形にします。')
+    _no_unknown(value, frozenset({"x", "y", "scale"}), where)
+
+    def number(key: str, default: str) -> Fraction:
+        raw = value.get(key, default)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise _fail(where, f"{key} は数値で指定してください。", "例: 0.5")
+        if isinstance(raw, float) and not math.isfinite(raw):
+            raise _fail(where, f"{key} が数値ではありません。", "有限の数値にしてください。")
+        text = str(raw).strip()
+        if not _PLAIN_DECIMAL.fullmatch(text) and not isinstance(raw, float):
+            raise _fail(
+                where, f"{key} の書き方が不正です ({raw!r})。", "0.5 のような小数にします。"
+            )
+        return Fraction(text)  # 10 進数として、厳密に分数にする (時刻の書き方 12s などは使わない)
+
+    region = zoom.Region(number("x", "0.5"), number("y", "0.5"), number("scale", "1"))
+    try:
+        zoom.validate_region(region, where)
+    except FcpAssistError as exc:
+        raise _fail(
+            where, "範囲外です。", exc.hint or "x と y は 0〜1、scale は 1〜4 です。"
+        ) from None
+    return region
 
 
 def _lines(item: dict[str, Any], where: str) -> tuple[str, ...]:
@@ -309,6 +372,13 @@ def describe(plan: Plan) -> list[str]:
             f"  {_mmss(s.start)}〜{_mmss(s.end)} を {float(s.speed * 100):g}%"
             + (f"  ({s.reason})" if s.reason else "")
             for s in plan.slowmo
+        ]
+    if plan.zoom:
+        lines.append(f"ズーム・パン: {len(plan.zoom)} か所")
+        lines += [
+            f"  {_mmss(z.start)}〜{_mmss(z.end)} を、({float(z.to.x):g}, {float(z.to.y):g}) へ"
+            f" {float(z.to.scale):g} 倍" + (f"  ({z.reason})" if z.reason else "")
+            for z in plan.zoom
         ]
     if plan.telops:
         lines.append(f"テロップ: {len(plan.telops)} 件")
@@ -484,16 +554,45 @@ def apply_plan(
             [(x.start, x.end, x.speed) for x in specs], seq_now.frame_duration
         )
 
-    def to_final_time(seconds: Fraction, what: str) -> Fraction:
-        t = to_cut_time(seconds, what)
+    def slow_shifted(t: Fraction) -> Fraction:
+        """粗編集後の時刻 t を、スローで長さが変わったあとの時刻にする。"""
         shifted = t
         for start, source_len, speed in slow_after:
-            extra = source_len * (1 / speed - 1)
             if start + source_len <= t:
-                shifted += extra
+                shifted += source_len * (1 / speed - 1)
             elif start <= t:
                 shifted += (t - start) * (1 / speed - 1)
         return shifted
+
+    def to_final_time(seconds: Fraction, what: str) -> Fraction:
+        return slow_shifted(to_cut_time(seconds, what))
+
+    # 2.5 ズーム・パン (スローのあと、テロップのまえ。長さは変わらない)
+    if plan.zoom:
+        zoom_specs: list[zoom.ZoomSpec] = []
+        for n, z in enumerate(plan.zoom, start=1):
+            a, b = to_cut_range(z.start, z.end, f"ズーム {n} 件目")
+            # 実際に適用されるのと同じ、フレーム境界の範囲にしてから、スローとの重なりを見る
+            first, span = zoom.snap_range(a, b, fd)
+            last = first + span
+            for start, source_len, _speed in slow_after:
+                end = start + source_len
+                if not (first < end and start < last):
+                    continue
+                # 丸めで 1 フレームだけ食い込む (接しているだけの指定) ときは、ズームを詰める
+                if start <= first and end - first <= fd and end < last:
+                    first = end
+                elif last - start <= fd and start > first:
+                    last = start
+                else:
+                    raise FcpAssistError(
+                        f"ズーム {n} 件目が、スローの範囲と重なっています。",
+                        hint="スローと重ならない範囲にしてください (重なりは未対応)。",
+                    )
+            zoom_specs.append(
+                zoom.ZoomSpec(slow_shifted(first), slow_shifted(last), z.to, z.start_from)
+            )
+        summary["zoom"] = zoom.apply_zoom(root, zoom_specs, result_name)
 
     # 3. テロップ (スローで延びたあとの時刻で付ける)
     if plan.telops:

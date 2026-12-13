@@ -248,6 +248,7 @@ def test_dry_run_checks_but_writes_nothing(projects_dir):
     assert "output" not in result and result["applied"] == {
         "cuts": 2,
         "slowmo": 1,
+        "zoom": 0,
         "telops": 3,
         "intro": 0,
         "outro": 0,
