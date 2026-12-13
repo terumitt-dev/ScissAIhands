@@ -15,6 +15,7 @@ from typing import Any
 from ..errors import FcpAssistError
 from ..fcpxml import plan as planlib
 from ..fcpxml import titles
+from ..fcpxml.timecode import parse_user_time
 
 DRAFT = "draft"  # 案のまま
 EDITED = "edited"  # 利用者が直した
@@ -29,7 +30,9 @@ _RANGE_FIELDS = {"start", "end"}
 
 
 def _num(value: Any) -> Decimal:
-    return Decimal(str(value))
+    """プランの時刻 (数、"12.5"、"1s"、"300/24s") を Decimal にする (parse_plan と同じ表記)。"""
+    seconds = parse_user_time(str(value))
+    return Decimal(seconds.numerator) / Decimal(seconds.denominator)
 
 
 def _out(value: Decimal) -> float:
@@ -119,15 +122,18 @@ class PlanState:
         """いまの状態のままでは、承認できない理由。空なら承認できる。"""
         found: list[str] = []
         kept = self._kept_cuts()
-        for a, b in zip(kept, kept[1:], strict=False):
-            if b[0] < a[1]:
-                found.append(f"カットが重なっています ({_span(a)} と {_span(b)})。")
+        latest: tuple[Decimal, Decimal] | None = None  # ここまでで、いちばん後ろまで続くカット
+        for cut in kept:
+            if latest is not None and cut[0] < latest[1]:
+                found.append(f"カットが重なっています ({_span(latest)} と {_span(cut)})。")
+            if latest is None or cut[1] > latest[1]:
+                latest = cut
         for kind in ("slowmo", "zoom"):
             for i, item in self._enabled(kind):
                 if kept and not _inside(kept, _num(item["start"]), _num(item["end"])):
                     found.append(f"{KIND_LABEL[kind]} {i + 1} 件目が、残すカットの外にあります。")
         for i, item in self._enabled("telops"):
-            if kept and not _inside(kept, _num(item["time"]), _num(item["time"])):
+            if kept and not _holds(kept, _num(item["time"])):
                 found.append(f"テロップ {i + 1} 件目が、残すカットの外にあります。")
         slows = [(_num(it["start"]), _num(it["end"])) for _, it in self._enabled("slowmo")]
         for i, item in self._enabled("zoom"):
@@ -216,6 +222,11 @@ class PlanState:
 
 def _inside(kept: list[tuple[Decimal, Decimal]], start: Decimal, end: Decimal) -> bool:
     return any(a <= start and end <= b for a, b in kept)
+
+
+def _holds(kept: list[tuple[Decimal, Decimal]], at: Decimal) -> bool:
+    """テロップの位置が、残すカットの中か。終わりの時刻は含まない (作成の規則と同じ)。"""
+    return any(a <= at < b for a, b in kept)
 
 
 def _mmss(value: Decimal) -> str:

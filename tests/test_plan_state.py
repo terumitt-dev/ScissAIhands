@@ -188,3 +188,43 @@ def test_no_intro_means_error_on_intro_edit():
         s.set_intro_text("x")
     with pytest.raises(FcpAssistError):
         s.set_intro_enabled(False)
+
+
+def test_time_strings_accepted_by_the_plan_are_accepted_here():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": "1s", "end": "300/24s"}],
+            "telops": [{"time": "2s", "text": "a"}],
+        },
+        20,
+    )
+    assert s.problems() == []
+    assert s.nudge("cuts", 0, "start", 1) == 1.1
+    s.approve()
+
+
+def test_telop_at_the_end_of_a_kept_cut_is_refused():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 10, "end": 20}],
+            "telops": [{"time": 19.9, "text": "a"}],
+        },
+        60,
+    )
+    assert s.problems() == []
+    s.nudge("telops", 0, "time", 1)  # 20.0 は、残す範囲の外
+    assert any("テロップ" in p for p in s.problems())
+
+
+def test_a_cut_inside_a_long_cut_is_found_even_with_cuts_after_it():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 0, "end": 10}, {"start": 1, "end": 2}, {"start": 3, "end": 4}],
+        },
+        60,
+    )
+    found = [p for p in s.problems() if "重なって" in p]
+    assert len(found) == 2
