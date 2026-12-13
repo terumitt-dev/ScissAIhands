@@ -20,7 +20,18 @@ from .analysis.ffmpeg import (
     stream_pcm,
 )
 from .errors import FcpAssistError
-from .fcpxml import cuts, document, habits, markers, outro, plan, reader, slowmo, titles
+from .fcpxml import (
+    cuts,
+    document,
+    habits,
+    markers,
+    outro,
+    plan,
+    reader,
+    slowmo,
+    styleguide,
+    titles,
+)
 from .fcpxml import profile as profiles
 from .fcpxml.timecode import parse_user_time
 from .platform import mac
@@ -1197,3 +1208,77 @@ def analyze_habits_files(paths: list[str], name: str | None = None) -> dict[str,
         "癖の集計の保存名の空きが見つかりません。",
         hint="許可フォルダ内の古い *.habits*.json を整理してください。",
     )
+
+
+STYLE_STEM = "style"
+MAX_JSON_BYTES = 8 * 1024 * 1024
+
+
+def _read_json_in_root(path: str, root_dir: Path, what: str, hint: str) -> Any:
+    """許可フォルダの中の JSON を、安全に読む (NaN などは断る。大きすぎるものも断る)。"""
+    file_path = resolve_inside(path, root_dir)
+    if not file_path.is_file() or file_path.suffix.lower() != ".json":
+        raise FcpAssistError(f"{what}は .json ファイルを指定してください。", hint=hint)
+    if file_path.stat().st_size > MAX_JSON_BYTES:
+        raise FcpAssistError(f"{what}のファイルが大きすぎます (上限 8 MiB)。")
+    try:
+        return json.loads(file_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+    except (ValueError, UnicodeDecodeError):
+        raise FcpAssistError(f"{what}を JSON として読めません。", hint=hint) from None
+
+
+def _verify_against_habits(guide: styleguide.StyleGuide, root_dir: Path) -> list[dict[str, Any]]:
+    habits_data = _read_json_in_root(
+        guide.habits, root_dir, "癖の集計", "analyze_habits の saved_to を、habits に書きます。"
+    )
+    if not isinstance(habits_data, dict):
+        raise FcpAssistError("癖の集計の形式が不正です。")
+    return styleguide.verify(guide, habits_data)
+
+
+def _summary_of(results: list[dict[str, Any]]) -> dict[str, Any]:
+    failed = [r for r in results if not r["ok"]]
+    return {"all_ok": not failed, "claims": len(results), "failed": len(failed), "results": results}
+
+
+def save_style_guide_file(data: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+    """スタイルガイド (主張と、数字の証拠) を検査して、集計と照らし、新しい .style.json に保存する。
+
+    証拠のない主張は、保存しない。数字が合わない主張は、保存はするが、理由つきで返す
+    (直して、もう一度保存する。使う前に verify_style_guide で確かめる)。
+    """
+    parsed = styleguide.parse_style_guide(data)
+    root_dir = allowed_root()
+    summary = _summary_of(_verify_against_habits(parsed, root_dir))
+    stem = re.sub(r"[^\w\-]+", "_", name or STYLE_STEM, flags=re.UNICODE).strip("._") or STYLE_STEM
+    body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    names = [f"{stem}.{STYLE_STEM}.json"] + [f"{stem}.{STYLE_STEM}-{n}.json" for n in range(2, 100)]
+    for candidate in names:
+        try:
+            write_new_file(root_dir / candidate, body)
+        except FileExistsError:
+            continue
+        except OSError:
+            raise FcpAssistError(
+                "スタイルガイドを保存できませんでした。",
+                hint=f"{root_dir.name} フォルダの書き込み権限と空き容量を確認してください。",
+            ) from None
+        return {"saved_to": candidate, **summary}
+    raise FcpAssistError(
+        "スタイルガイドの保存名の空きが見つかりません。",
+        hint=f"許可フォルダ内の古い *.{STYLE_STEM}*.json を整理してください。",
+    )
+
+
+def verify_style_guide_file(path: str) -> dict[str, Any]:
+    """保存したスタイルガイドを、集計と照らし直す。ガイドの文章と、主張ごとの結果を返す。"""
+    root_dir = allowed_root()
+    data = _read_json_in_root(
+        path, root_dir, "スタイルガイド", "save_style_guide で保存したファイルを指定します。"
+    )
+    parsed = styleguide.parse_style_guide(data)
+    return {
+        "guide": parsed.guide,
+        "habits": parsed.habits,
+        **_summary_of(_verify_against_habits(parsed, root_dir)),
+    }

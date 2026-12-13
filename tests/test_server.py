@@ -24,6 +24,8 @@ def test_tools_are_registered_with_safe_annotations():
         "save_plan",
         "build_from_plan",
         "analyze_habits",
+        "save_style_guide",
+        "verify_style_guide",
     }
     assert tools["fcp_read_timeline"].annotations.read_only_hint is True
     assert tools["fcp_add_markers"].annotations.destructive_hint is False
