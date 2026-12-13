@@ -962,6 +962,11 @@ def _notes_path(root_dir: Path, media: Path) -> list[Path]:
     ]
 
 
+def _motion_segment_seconds(analyzed_seconds: float) -> float:
+    """動きの区間の長さ。短い動画は 2 秒。長い動画は、区間の数が上限 (1800) に収まる長さにする。"""
+    return max(2.0, float(math.ceil(analyzed_seconds / 1500)))
+
+
 def understand_video_file(
     path: str,
     *,
@@ -985,7 +990,11 @@ def understand_video_file(
     peak_result = analyze_audio_peaks_file(
         path, genre=genre, start_s=start_s, duration_s=duration_s
     )
-    motion_result = analyze_motion_file(path, genre=genre, start_s=start_s, duration_s=duration_s)
+    # 長い動画では、区間の数が上限 (MAX_SEGMENTS) を超えて、一覧が省かれるので、区間を粗くする
+    segment_s = _motion_segment_seconds(float(peak_result["analyzed"]["seconds"]))
+    motion_result = analyze_motion_file(
+        path, genre=genre, segment_s=segment_s, start_s=start_s, duration_s=duration_s
+    )
 
     speech_info: dict[str, Any]
     if not use_speech:
@@ -1007,10 +1016,16 @@ def understand_video_file(
         "audio_peaks": peak_result["candidates"],
         "motion_top": motion_result["top"],
         # 動きの全区間 [開始, 終わり, 動き]。見せ場の候補を出すとき、動きが増えたかを調べるのに使う
-        "motion_segments": [
-            [float(x["start"]), float(x["end"]), x["motion"]]
-            for x in motion_result.get("segments", [])
-        ],
+        **(
+            {
+                "motion_segments": [
+                    [float(x["start"]), float(x["end"]), x["motion"]]
+                    for x in motion_result["segments"]
+                ]
+            }
+            if "segments" in motion_result
+            else {"motion_segments_omitted": True}  # 空の一覧にはしない (古いメモと同じ扱い)
+        ),
         "scene_changes": motion_result["scene_changes"],
         "speech": speech_info,
         "note": (

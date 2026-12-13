@@ -24,7 +24,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from .errors import FcpAssistError
+from .fcpxml import titles
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+MIN_TELOP_S = 0.4  # 残す範囲の終わりに近すぎて、これより短くなるテロップは、入れない
 _ONLY_MARKS = re.compile(r"[\s\W_。、．，.!！?？…ー〜~]*")
 MAX_REASON = 200
 
@@ -106,8 +109,11 @@ def _peaks(
 def _motion_after(
     segments: list[tuple[float, float, float]], time: float, length: float
 ) -> float | None:
-    """time から length 秒の間にかかる区間の、動きの最大。区間が無ければ None。"""
-    inside = [m for a, b, m in segments if b > time and a < time + length]
+    """音のあと (time から length 秒) の区間の、動きの最大。区間が無ければ None。
+
+    音をまたぐ区間は、音の前の動き (投球や構え) を含むので、使わない (音の「あと」だけを見る)。
+    """
+    inside = [m for a, b, m in segments if a >= time - 0.01 and a < time + length]
     return max(inside) if inside else None
 
 
@@ -147,7 +153,8 @@ def _merge(ranges: list[list[float]], gap: float) -> list[list[float]]:
 
 
 def _clean_text(text: str) -> str:
-    return text.strip()
+    """テロップの文字にする。制御文字を取り除き、テロップの上限の長さで切る。"""
+    return _CONTROL.sub("", text).strip()[: titles.MAX_TEXT_LENGTH]
 
 
 def suggest(
@@ -163,10 +170,19 @@ def suggest(
     warnings: list[str] = [
         "動画を見ていない、数値だけの判定です。画像で確かめてから使ってください。"
     ]
-    if baseline is None or baseline <= 0:
+    motion_known = True
+    if not full:
+        # 上位の区間だけでは、「普段の動き」を測れない (基準が高く出すぎる)。倍率の判定は使わない
+        baseline = None
+        motion_known = False
+        warnings.append(
+            "動きの全区間が無い古い理解メモです。動きの判定を使わず、音のピークだけで選びました "
+            "(自信が低い)。understand_video で作り直すと、判定が確かになります。"
+        )
+    elif baseline is None or baseline <= 0:
+        baseline = None
+        motion_known = False
         warnings.append("動きのデータがないため、音のピークだけで判定しています (自信が低い)。")
-    elif not full:
-        warnings.append("動きの全区間が無い古い理解メモです。作り直すと、判定が確かになります。")
 
     scored: list[dict[str, Any]] = []
     for time, db in _peaks(notes, params, window):
@@ -196,9 +212,11 @@ def suggest(
         # 動きが増えたものが無い: 最も強い音を 1 つだけ、自信が低いと明記して出す
         chosen = [max(scored, key=lambda h: h["strength_db"])]
         confidence = "low"
-        warnings.append(
-            "音のあとに動きが増えた場面がありません。最も強い音を、仮に選びました (自信が低い)。"
-        )
+        if motion_known:  # 動きが分かっていて、増えた場面が無かったときだけ、この理由を出す
+            warnings.append(
+                "音のあとに動きが増えた場面がありません。"
+                "最も強い音を、仮に選びました (自信が低い)。"
+            )
     if not chosen:
         raise FcpAssistError(
             "見せ場の候補を作れませんでした (強い音のピークがありません)。",
@@ -238,8 +256,9 @@ def suggest(
                 }
             )
 
-    telops = []
+    telops: list[dict[str, Any]] = []
     speech = notes.get("speech", {})
+    last_end = -1.0
     for seg in speech.get("segments", []) if isinstance(speech, dict) else []:
         if len(telops) >= params.max_telops or not isinstance(seg, dict):
             continue
@@ -247,13 +266,19 @@ def suggest(
         text = _clean_text(str(seg.get("text", "")))
         if start is None or end is None or len(text) < 2 or not _ONLY_MARKS.sub("", text):
             continue
-        if not any(a <= start <= b for a, b in cuts):
+        cut = next(((a, b) for a, b in cuts if a <= start <= b), None)
+        if cut is None:
             continue
+        # 表示の終わりは、残す範囲の終わりまで。前のテロップと重ならないように、飛ばす
+        shown = min(min(max(end - start + 0.6, 0.8), 2.5), cut[1] - start)
+        if shown < MIN_TELOP_S or start < last_end:
+            continue
+        last_end = start + shown
         telops.append(
             {
                 "time": round(start, 2),
-                "text": text[:200],
-                "duration": round(min(max(end - start + 0.6, 0.8), 2.5), 2),
+                "text": text,
+                "duration": round(shown, 2),
                 "template": params.telop_template,
                 "reason": f"声の文字 (聞き取り結果。聞き間違いの可能性)。案: 「{text[:40]}」",
             }

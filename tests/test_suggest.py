@@ -362,3 +362,128 @@ def test_a_recording_start_thump_followed_by_motion_is_still_ignored():
         motion_segments=[[i * 2.0, (i + 1) * 2.0, m] for i, m in enumerate(motion)],
     )
     assert [h["peak"] for h in suggest.suggest(notes)["highlights"]] != [0.09]
+
+
+# --- 自己レビューの指摘 -----------------------------------------------------------------------
+
+
+def test_a_very_long_spoken_text_is_cut_to_the_telop_limit_and_the_plan_stays_valid():
+    result = suggest.suggest(_notes(speech=_speech((34.2, 34.8, "あ" * 150))))
+    (telop,) = result["plan"]["telops"]
+    assert len(telop["text"]) == plans.titles.validate_text.__globals__["MAX_TEXT_LENGTH"]
+    assert len(telop["reason"]) <= plans.MAX_REASON_LENGTH
+    _validated(result)  # 長い声の文字で、候補全体が検査に落ちない
+
+
+def test_control_characters_are_removed_from_the_spoken_text():
+    result = suggest.suggest(_notes(speech=_speech((34.2, 34.8, "ナ\x00イ\x07ス\x1f"))))
+    assert result["plan"]["telops"][0]["text"] == "ナイス"
+    _validated(result)
+
+
+def test_motion_before_the_sound_does_not_make_a_highlight():
+    """音の直前の大きな動き (投球の前触れ) は、音をまたぐ区間に入っても、「音のあと」に数えない。"""
+    motion = [1.3] * 21
+    motion[16] = 4.0  # 32〜34 秒。ピーク 33.5 秒をまたぐ。あとは静か
+    notes = _notes(
+        audio_peaks=[{"peak": "33.5", "score_db": 40.0}],
+        motion_segments=[[i * 2.0, min((i + 1) * 2.0, 41.0), m] for i, m in enumerate(motion)],
+    )
+    result = suggest.suggest(notes)
+    assert result["confidence"] == "low" and any(
+        "動きが増えた場面がありません" in w for w in result["warnings"]
+    )
+
+
+def test_motion_right_after_the_sound_still_counts():
+    motion = [1.3] * 21
+    motion[17] = 4.0  # 34〜36 秒 (ピーク 33.5 秒のあと)
+    notes = _notes(
+        audio_peaks=[{"peak": "33.5", "score_db": 40.0}],
+        motion_segments=[[i * 2.0, min((i + 1) * 2.0, 41.0), m] for i, m in enumerate(motion)],
+    )
+    assert suggest.suggest(notes)["confidence"] == "medium"
+
+
+def test_an_old_note_does_not_use_the_motion_ratio_at_all():
+    """上位の区間だけでは、普段の動きを測れない (基準が高く出る)。最初から、音だけ・自信が低い。"""
+    notes = _notes()
+    del notes["motion_segments"]
+    notes["motion_top"] = [
+        {"start": "34.000", "end": "36.000", "motion": 2.0},
+        {"start": "36.000", "end": "38.000", "motion": 3.05},
+    ]
+    result = suggest.suggest(notes)
+    assert result["confidence"] == "low"
+    assert any("音のピークだけで選びました" in w and "作り直す" in w for w in result["warnings"])
+    assert not any(
+        "動きが増えた場面がありません" in w for w in result["warnings"]
+    )  # 関係のない理由を出さない
+    assert all(h["motion_ratio"] is None for h in result["highlights"])
+
+
+def test_a_telop_is_shortened_to_stay_inside_the_cut():
+    """見せ場の終わり (38.8 秒) の 0.5 秒前に始まる声は、表示が、残す範囲の終わりで切れる。"""
+    (cut,) = suggest.suggest(_notes())["plan"]["cuts"]
+    start = round(cut["end"] - 0.5, 2)
+    result = suggest.suggest(_notes(speech=_speech((start, start + 2.0, "ギリギリ"))))
+    (telop,) = result["plan"]["telops"]
+    assert telop["time"] + telop["duration"] <= cut["end"] + 0.001
+    _validated(result)
+
+
+def test_a_telop_too_close_to_the_end_of_the_cut_is_dropped():
+    (cut,) = suggest.suggest(_notes())["plan"]["cuts"]
+    start = round(cut["end"] - 0.2, 2)  # 残りが 0.2 秒 (最低の長さに足りない)
+    assert (
+        suggest.suggest(_notes(speech=_speech((start, start + 1.0, "遅すぎ"))))["plan"]["telops"]
+        == []
+    )
+
+
+def test_overlapping_telops_are_not_made():
+    items = [(34.0, 34.2, "ひとつめ"), (34.5, 34.7, "ふたつめ"), (36.5, 36.8, "みっつめ")]
+    texts = [t["text"] for t in suggest.suggest(_notes(speech=_speech(*items)))["plan"]["telops"]]
+    assert texts == [
+        "ひとつめ",
+        "みっつめ",
+    ]  # ひとつめは、表示 (0.8 秒) が 34.8 秒まで。ふたつめは重なるので、飛ばす
+    telops = suggest.suggest(_notes(speech=_speech(*items)))["plan"]["telops"]
+    for first, second in zip(telops, telops[1:], strict=False):
+        assert first["time"] + first["duration"] <= second["time"]
+
+
+def test_the_motion_segment_length_grows_for_long_videos_to_stay_under_the_limit():
+    assert service._motion_segment_seconds(41.0) == 2.0  # noqa: SLF001
+    assert service._motion_segment_seconds(3000.0) == 2.0  # noqa: SLF001
+    for seconds in (3601.0, 7200.0, 20000.0, 86400.0):
+        length = service._motion_segment_seconds(seconds)  # noqa: SLF001
+        assert seconds / length <= service.MAX_SEGMENTS
+
+
+def test_notes_never_get_an_empty_list_when_the_motion_segments_were_omitted(
+    projects_dir, monkeypatch
+):
+    """区間が省かれたとき、空の一覧 (動きが無い、と読める) にせず、省かれたと分かるようにする。"""
+    from audio_helpers import synth, write_wav
+    from video_helpers import frames, write_video
+
+    from scissaihands.analysis.ffmpeg import find_ffmpeg
+
+    try:
+        ffmpeg = find_ffmpeg()
+    except FcpAssistError:
+        pytest.skip("ffmpeg がありません")
+    wav = write_wav(projects_dir / "a.wav", synth(seconds=6, impacts=((2.0, 0.8),), cheer=None))
+    write_video(ffmpeg, projects_dir / "a.mp4", frames(seconds=6, cut_at=None), wav=wav)
+    real = service.analyze_motion_file
+
+    def omitted(*args, **kwargs):
+        result = real(*args, **kwargs)
+        result.pop("segments", None)
+        result["segments_omitted"] = "省略"
+        return result
+
+    monkeypatch.setattr(service, "analyze_motion_file", omitted)
+    notes = service.understand_video_file("a.mp4", use_speech=False, save=False)
+    assert "motion_segments" not in notes and notes["motion_segments_omitted"] is True
