@@ -366,3 +366,33 @@ def test_a_cut_past_the_end_of_the_video_is_cut_at_the_end():
     found = s.problems()
     assert any("スロー 1 件目が、残すカットの外" in p for p in found)
     assert any("テロップ 1 件目が、残すカットの外" in p for p in found)
+
+
+def test_a_cut_that_starts_at_or_after_the_end_of_the_video_is_refused():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 0, "end": 10}, {"start": 60, "end": 70}],
+        },
+        60,
+    )
+    assert s.problems() == ["カット 2 件目が、動画の範囲の外にあります。"]
+    s.set_enabled("cuts", 1, False)
+    assert s.problems() == []
+
+
+def test_when_every_cut_is_past_the_end_ranges_are_still_checked():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 70, "end": 80}],
+            "slowmo": [{"start": 1, "end": 2, "speed": 50}],
+            "telops": [{"time": 1, "text": "a"}],
+        },
+        60,
+    )
+    assert s.problems() == [
+        "カット 1 件目が、動画の範囲の外にあります。",
+        "スロー 1 件目が、残すカットの外にあります。",
+        "テロップ 1 件目が、残すカットの外にあります。",
+    ]

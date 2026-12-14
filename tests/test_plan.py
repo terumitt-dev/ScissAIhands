@@ -488,6 +488,10 @@ _Z = {"x": 0.5, "y": 0.5, "scale": 1.5}
         {"zoom": [{"start": 59, "end": 61, "to": _Z}]},
         {"cuts": [{"start": 50, "end": 70}], "slowmo": [{"start": 58, "end": 60}]},
         {"cuts": [{"start": 50, "end": 70}], "slowmo": [{"start": 59, "end": 61}]},
+        {"cuts": [{"start": 60, "end": 70}]},
+        {"cuts": [{"start": 70, "end": 80}], "slowmo": [{"start": 1, "end": 2}]},
+        {"cuts": [{"start": 0, "end": 10}, {"start": 60, "end": 70}]},
+        {"cuts": [{"start": 59.9, "end": 70}], "telops": [{"time": 59.9, "text": "a"}]},
     ],
 )
 def test_plan_screen_approves_exactly_what_can_be_built(projects_dir, extra):
