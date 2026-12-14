@@ -479,6 +479,9 @@ _Z = {"x": 0.5, "y": 0.5, "scale": 1.5}
         {"slowmo": [{"start": 1, "end": 3.1}, {"start": 3, "end": 5}]},
         {"zoom": [{"start": 6, "end": 8, "to": _Z}, {"start": 8, "end": 9, "to": _Z}]},
         {"zoom": [{"start": 6, "end": 8, "to": _Z}, {"start": 7.9, "end": 9, "to": _Z}]},
+        # カットがないときの、動画の終わりの手前 / ちょうど終わりのテロップ (動画は 60 秒)
+        {"telops": [{"time": 59.9, "text": "a"}]},
+        {"telops": [{"time": 60, "text": "a"}]},
     ],
 )
 def test_plan_screen_approves_exactly_what_can_be_built(projects_dir, extra):
@@ -488,7 +491,7 @@ def test_plan_screen_approves_exactly_what_can_be_built(projects_dir, extra):
     data = {**BASE, **extra}
     approvable = PlanState(data, 60).problems() == []
     try:
-        _build(projects_dir, data, dry_run=True)
+        _build(projects_dir, data, template_sources=TEMPLATES, dry_run=True)
         built = True
     except FcpAssistError:
         built = False

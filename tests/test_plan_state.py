@@ -284,3 +284,54 @@ def test_range_may_end_exactly_at_the_end_of_a_kept_cut_but_not_after():
     assert s.problems() == []  # 終わりがカットの終わりと同じなのは、作成側でも通る
     s.nudge("slowmo", 0, "end", 1)  # 20.1 は、残す範囲を出る
     assert any("スロー 1 件目が" in p for p in s.problems())
+
+
+def test_null_intro_is_treated_as_no_intro():
+    s = ps.PlanState({"schema_version": 1, "intro": None}, 10)
+    assert s.intro is None and not s.intro_enabled
+    with pytest.raises(FcpAssistError):
+        s.set_intro_text("a")
+    with pytest.raises(FcpAssistError):
+        s.set_intro_enabled(True)
+    s.approve()
+    assert "intro" not in s.plan_for_build()
+
+
+def test_telop_at_the_end_of_the_video_is_refused_without_cuts():
+    s = ps.PlanState({"schema_version": 1, "telops": [{"time": 59.9, "text": "a"}]}, 60)
+    assert s.problems() == []
+    s.nudge("telops", 0, "time", 1)  # 60.0 は、動画の終わり (作成側は含めない)
+    assert any("動画の終わり" in p for p in s.problems())
+
+
+def test_telop_at_the_end_of_the_video_is_refused_when_all_cuts_are_off():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 10, "end": 20}],
+            "telops": [{"time": 60, "text": "a"}],
+        },
+        60,
+    )
+    assert any("残すカットの外" in p for p in s.problems())
+    s.set_enabled("cuts", 0, False)
+    assert any("動画の終わり" in p for p in s.problems())
+
+
+def test_nested_slowmos_report_every_overlap_at_once():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "slowmo": [
+                {"start": 0, "end": 10, "speed": 50},
+                {"start": 1, "end": 2, "speed": 50},
+                {"start": 3, "end": 4, "speed": 50},
+            ],
+        },
+        60,
+    )
+    found = [p for p in s.problems() if "重なって" in p]
+    assert found == [
+        "スロー 1 件目と 2 件目が重なっています。",
+        "スロー 1 件目と 3 件目が重なっています。",
+    ]

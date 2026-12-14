@@ -45,6 +45,9 @@ class PlanState:
         planlib.parse_plan(data)
         self._data = copy.deepcopy(data)
         self._on: dict[str, list[bool]] = {k: [True] * len(self._data.get(k, [])) for k in KINDS}
+        # "intro": null は、parse_plan と同じく導入なしとして扱う
+        if self._data.get("intro") is None:
+            self._data.pop("intro", None)
         self._intro_on = "intro" in self._data
         self.duration_s = duration_s
         self.status = DRAFT
@@ -122,12 +125,8 @@ class PlanState:
         """いまの状態のままでは、承認できない理由。空なら承認できる。"""
         found: list[str] = []
         kept = self._kept_cuts()
-        latest: tuple[Decimal, Decimal] | None = None  # ここまでで、いちばん後ろまで続くカット
-        for cut in kept:
-            if latest is not None and cut[0] < latest[1]:
-                found.append(f"カットが重なっています ({_span(latest)} と {_span(cut)})。")
-            if latest is None or cut[1] > latest[1]:
-                latest = cut
+        for earlier, later in _overlaps([(a, b, 0) for a, b in kept]):
+            found.append(f"カットが重なっています ({_span(earlier[:2])} と {_span(later[:2])})。")
         # 作成側 (cuts.plan_windows) と同じく、接する・重なるカットは 1 つの範囲として見る
         windows = _merge(kept)
         for kind in ("slowmo", "zoom"):
@@ -135,16 +134,17 @@ class PlanState:
                 if windows and not _inside(windows, _num(item["start"]), _num(item["end"])):
                     found.append(f"{KIND_LABEL[kind]} {i + 1} 件目が、残すカットの外にあります。")
             # 同じ種類どうしの重なりは、作成側 (slowmo / zoom) で断られる。接するだけならよい
-            spans = sorted((_num(it["start"]), _num(it["end"]), i) for i, it in self._enabled(kind))
-            for earlier, later in zip(spans, spans[1:], strict=False):
-                if later[0] < earlier[1]:
-                    found.append(
-                        f"{KIND_LABEL[kind]} {earlier[2] + 1} 件目と {later[2] + 1} 件目が"
-                        "重なっています。"
-                    )
+            spans = [(_num(it["start"]), _num(it["end"]), i) for i, it in self._enabled(kind)]
+            for earlier, later in _overlaps(spans):
+                pair = f"{earlier[2] + 1} 件目と {later[2] + 1} 件目"
+                found.append(f"{KIND_LABEL[kind]} {pair}が重なっています。")
         for i, item in self._enabled("telops"):
-            if windows and not _holds(windows, _num(item["time"])):
+            at = _num(item["time"])
+            if windows and not _holds(windows, at):
                 found.append(f"テロップ {i + 1} 件目が、残すカットの外にあります。")
+            elif not windows and self.duration_s is not None and at >= _num(self.duration_s):
+                # カットがなくても、作成側は動画の終わりの時刻を範囲に含めない
+                found.append(f"テロップ {i + 1} 件目が、動画の終わりにあります。")
         slows = [(_num(it["start"]), _num(it["end"])) for _, it in self._enabled("slowmo")]
         for i, item in self._enabled("zoom"):
             s, e = _num(item["start"]), _num(item["end"])
@@ -228,6 +228,22 @@ class PlanState:
         end = new if field == "end" else _num(item["end"])
         if end - start < MIN_SPAN_S:
             raise FcpAssistError(f"区間が {MIN_SPAN_S} 秒より短くなるので、ずらせません。")
+
+
+Span = tuple[Decimal, Decimal, int]
+
+
+def _overlaps(spans: list[Span]) -> list[tuple[Span, Span]]:
+    """重なる組を、すべて返す。開始順に並べ、ここまででいちばん後ろまで続く区間と比べる
+    (入れ子になった区間も見落とさない)。接するだけなら重なりではない。"""
+    found: list[tuple[Span, Span]] = []
+    latest: Span | None = None
+    for span in sorted(spans):
+        if latest is not None and span[0] < latest[1]:
+            found.append((latest, span))
+        if latest is None or span[1] > latest[1]:
+            latest = span
+    return found
 
 
 def _merge(kept: list[tuple[Decimal, Decimal]]) -> list[tuple[Decimal, Decimal]]:
