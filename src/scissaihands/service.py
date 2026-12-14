@@ -15,7 +15,7 @@ from . import suggest as suggesting
 from .ai import prompts as ai_prompts
 from .ai import runner as ai_runner
 from .ai.schema import PLAN_SCHEMA
-from .analysis import motion, peaks, speech
+from .analysis import motion, peaks, probe, speech
 from .analysis.ffmpeg import (
     SAMPLE_RATE,
     grab_frame,
@@ -25,6 +25,7 @@ from .analysis.ffmpeg import (
 )
 from .errors import FcpAssistError
 from .fcpxml import (
+    blank,
     cuts,
     document,
     habits,
@@ -1056,6 +1057,24 @@ def understand_video_file(
             )
         notes["saved_to"] = rel_to_root(saved, root_dir)
     return notes
+
+
+def create_base_project_file(path: str, name: str | None = None) -> dict[str, Any]:
+    """動画 1 本を置いただけの FCPXML (編集プランを当てる、もとのプロジェクト) を新しく作る。
+
+    長さ・フレームレート・大きさは動画から読む。動画は変更せず、出力は新しいファイルだけ。
+    """
+    root_dir = allowed_root()
+    media, _ = resolve_media_file(path, media_roots())
+    info = probe.probe(media)
+    data = blank.build_blank(media, info, name)
+    candidates = unique_output_path(root_dir / (media.stem[:100] or "video"), "base")
+    saved = _save_first_free(candidates, data, 0o644, "*.base*.fcpxml")
+    return {
+        "output": rel_to_root(saved, root_dir),
+        "seconds": float(info.duration),
+        "note": "動画を 1 本置いただけのプロジェクトです。編集プランを当てて下書きを作ります。",
+    }
 
 
 PLAN_STEM = "plan"
