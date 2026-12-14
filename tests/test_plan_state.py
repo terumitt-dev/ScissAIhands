@@ -228,3 +228,59 @@ def test_a_cut_inside_a_long_cut_is_found_even_with_cuts_after_it():
     )
     found = [p for p in s.problems() if "重なって" in p]
     assert len(found) == 2
+
+
+def test_overlapping_slowmos_or_zooms_of_the_same_kind_block_approval():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "slowmo": [{"start": 1, "end": 3, "speed": 50}, {"start": 3, "end": 5, "speed": 50}],
+            "zoom": [
+                {"start": 6, "end": 8, "to": {"x": 0.5, "y": 0.5, "scale": 1.5}},
+                {"start": 8, "end": 9, "to": {"x": 0.5, "y": 0.5, "scale": 1.5}},
+            ],
+        },
+        20,
+    )
+    assert s.problems() == []  # 接するだけなら作成できる
+    s.nudge("slowmo", 0, "end", 1)  # 3 → 3.1、2 件目 (3–5) と重なる
+    s.nudge("zoom", 1, "start", -1)  # 8 → 7.9、1 件目 (6–8) と重なる
+    found = s.problems()
+    assert any("スロー 1 件目と 2 件目" in p for p in found)
+    assert any("ズーム 1 件目と 2 件目" in p for p in found)
+    with pytest.raises(FcpAssistError):
+        s.approve()
+    s.set_enabled("slowmo", 1, False)
+    s.set_enabled("zoom", 0, False)
+    assert s.problems() == []  # OFF の項目は見ない
+
+
+def test_slowmo_and_zoom_across_touching_cuts_are_accepted():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 0, "end": 10}, {"start": 10, "end": 20}],
+            "slowmo": [{"start": 9, "end": 11, "speed": 50}],
+            "zoom": [{"start": 12, "end": 20, "to": {"x": 0.5, "y": 0.5, "scale": 1.5}}],
+        },
+        60,
+    )
+    assert s.problems() == []  # 作成側は接するカットを 1 つにまとめる
+    s.set_enabled("cuts", 1, False)  # 10–20 を外すと、どちらも残す範囲の外
+    found = s.problems()
+    assert any("スロー 1 件目が" in p for p in found)
+    assert any("ズーム 1 件目が" in p for p in found)
+
+
+def test_range_may_end_exactly_at_the_end_of_a_kept_cut_but_not_after():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 10, "end": 20}, {"start": 30, "end": 40}],
+            "slowmo": [{"start": 18, "end": 20, "speed": 50}],
+        },
+        60,
+    )
+    assert s.problems() == []  # 終わりがカットの終わりと同じなのは、作成側でも通る
+    s.nudge("slowmo", 0, "end", 1)  # 20.1 は、残す範囲を出る
+    assert any("スロー 1 件目が" in p for p in s.problems())

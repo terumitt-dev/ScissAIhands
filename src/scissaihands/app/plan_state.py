@@ -128,12 +128,22 @@ class PlanState:
                 found.append(f"カットが重なっています ({_span(latest)} と {_span(cut)})。")
             if latest is None or cut[1] > latest[1]:
                 latest = cut
+        # 作成側 (cuts.plan_windows) と同じく、接する・重なるカットは 1 つの範囲として見る
+        windows = _merge(kept)
         for kind in ("slowmo", "zoom"):
             for i, item in self._enabled(kind):
-                if kept and not _inside(kept, _num(item["start"]), _num(item["end"])):
+                if windows and not _inside(windows, _num(item["start"]), _num(item["end"])):
                     found.append(f"{KIND_LABEL[kind]} {i + 1} 件目が、残すカットの外にあります。")
+            # 同じ種類どうしの重なりは、作成側 (slowmo / zoom) で断られる。接するだけならよい
+            spans = sorted((_num(it["start"]), _num(it["end"]), i) for i, it in self._enabled(kind))
+            for earlier, later in zip(spans, spans[1:], strict=False):
+                if later[0] < earlier[1]:
+                    found.append(
+                        f"{KIND_LABEL[kind]} {earlier[2] + 1} 件目と {later[2] + 1} 件目が"
+                        "重なっています。"
+                    )
         for i, item in self._enabled("telops"):
-            if kept and not _holds(kept, _num(item["time"])):
+            if windows and not _holds(windows, _num(item["time"])):
                 found.append(f"テロップ {i + 1} 件目が、残すカットの外にあります。")
         slows = [(_num(it["start"]), _num(it["end"])) for _, it in self._enabled("slowmo")]
         for i, item in self._enabled("zoom"):
@@ -220,7 +230,19 @@ class PlanState:
             raise FcpAssistError(f"区間が {MIN_SPAN_S} 秒より短くなるので、ずらせません。")
 
 
+def _merge(kept: list[tuple[Decimal, Decimal]]) -> list[tuple[Decimal, Decimal]]:
+    """開始順のカットのうち、接する・重なるものを 1 つの範囲にまとめる (作成側と同じ規則)。"""
+    merged: list[tuple[Decimal, Decimal]] = []
+    for a, b in kept:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
 def _inside(kept: list[tuple[Decimal, Decimal]], start: Decimal, end: Decimal) -> bool:
+    """区間が、残す範囲の 1 つに収まるか。終わりは範囲の終わりと同じでよい (作成の規則と同じ)。"""
     return any(a <= start and end <= b for a, b in kept)
 
 

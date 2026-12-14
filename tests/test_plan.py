@@ -457,3 +457,39 @@ def test_title_is_applied_even_without_cuts(projects_dir):
 def test_odd_number_forms_are_refused_with_a_clear_error(value):
     with pytest.raises(FcpAssistError):
         plans.parse_plan({**BASE, "cuts": [{"start": value, "end": 100}]})
+
+
+_Z = {"x": 0.5, "y": 0.5, "scale": 1.5}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # 接するカットをまたぐスロー・ズーム (作成側は接するカットを 1 つにまとめる)
+        {
+            "cuts": [{"start": 0, "end": 10}, {"start": 10, "end": 20}],
+            "slowmo": [{"start": 9, "end": 11}],
+            "zoom": [{"start": 12, "end": 20, "to": _Z}],
+        },
+        # 終わりがカットの終わりと同じ / 少しはみ出す
+        {"cuts": [{"start": 10, "end": 20}], "slowmo": [{"start": 18, "end": 20}]},
+        {"cuts": [{"start": 10, "end": 20}], "slowmo": [{"start": 18, "end": 20.1}]},
+        # 同じ種類どうしが接する / 重なる
+        {"slowmo": [{"start": 1, "end": 3}, {"start": 3, "end": 5}]},
+        {"slowmo": [{"start": 1, "end": 3.1}, {"start": 3, "end": 5}]},
+        {"zoom": [{"start": 6, "end": 8, "to": _Z}, {"start": 8, "end": 9, "to": _Z}]},
+        {"zoom": [{"start": 6, "end": 8, "to": _Z}, {"start": 7.9, "end": 9, "to": _Z}]},
+    ],
+)
+def test_plan_screen_approves_exactly_what_can_be_built(projects_dir, extra):
+    """プラン画面 (PlanState) の承認の判定が、実際の作成の成否と一致する。"""
+    from scissaihands.app.plan_state import PlanState
+
+    data = {**BASE, **extra}
+    approvable = PlanState(data, 60).problems() == []
+    try:
+        _build(projects_dir, data, dry_run=True)
+        built = True
+    except FcpAssistError:
+        built = False
+    assert approvable == built
