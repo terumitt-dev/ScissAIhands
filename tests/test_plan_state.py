@@ -301,7 +301,7 @@ def test_telop_at_the_end_of_the_video_is_refused_without_cuts():
     s = ps.PlanState({"schema_version": 1, "telops": [{"time": 59.9, "text": "a"}]}, 60)
     assert s.problems() == []
     s.nudge("telops", 0, "time", 1)  # 60.0 は、動画の終わり (作成側は含めない)
-    assert any("動画の終わり" in p for p in s.problems())
+    assert any("動画の範囲の外" in p for p in s.problems())
 
 
 def test_telop_at_the_end_of_the_video_is_refused_when_all_cuts_are_off():
@@ -315,7 +315,7 @@ def test_telop_at_the_end_of_the_video_is_refused_when_all_cuts_are_off():
     )
     assert any("残すカットの外" in p for p in s.problems())
     s.set_enabled("cuts", 0, False)
-    assert any("動画の終わり" in p for p in s.problems())
+    assert any("動画の範囲の外" in p for p in s.problems())
 
 
 def test_nested_slowmos_report_every_overlap_at_once():
@@ -335,3 +335,34 @@ def test_nested_slowmos_report_every_overlap_at_once():
         "スロー 1 件目と 2 件目が重なっています。",
         "スロー 1 件目と 3 件目が重なっています。",
     ]
+
+
+def test_slowmo_and_zoom_past_the_end_of_the_video_are_refused_without_cuts():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "slowmo": [{"start": 59, "end": 61, "speed": 50}],
+            "zoom": [{"start": 1, "end": 2, "to": {"x": 0.5, "y": 0.5, "scale": 1.5}}],
+        },
+        60,
+    )
+    found = s.problems()
+    assert found == ["スロー 1 件目が、動画の範囲の外にあります。"]
+    assert (
+        ps.PlanState({"schema_version": 1, "slowmo": [{"start": 59, "end": 61}]}).problems() == []
+    )
+
+
+def test_a_cut_past_the_end_of_the_video_is_cut_at_the_end():
+    s = ps.PlanState(
+        {
+            "schema_version": 1,
+            "cuts": [{"start": 50, "end": 70}],
+            "slowmo": [{"start": 59, "end": 61, "speed": 50}],
+            "telops": [{"time": 60, "text": "a"}],
+        },
+        60,
+    )
+    found = s.problems()
+    assert any("スロー 1 件目が、残すカットの外" in p for p in found)
+    assert any("テロップ 1 件目が、残すカットの外" in p for p in found)

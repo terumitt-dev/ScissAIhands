@@ -127,24 +127,26 @@ class PlanState:
         kept = self._kept_cuts()
         for earlier, later in _overlaps([(a, b, 0) for a, b in kept]):
             found.append(f"カットが重なっています ({_span(earlier[:2])} と {_span(later[:2])})。")
-        # 作成側 (cuts.plan_windows) と同じく、接する・重なるカットは 1 つの範囲として見る
+        # 作成側 (cuts.plan_windows) と同じく、接する・重なるカットは 1 つの範囲として見て、
+        # 動画の長さで切る。カットがなければ、動画の全体が残す範囲 (長さが分からなければ見ない)
         windows = _merge(kept)
+        where = "残すカットの外" if windows else "動画の範囲の外"
+        if self.duration_s is not None:
+            end = _num(self.duration_s)
+            windows = [(a, min(b, end)) for a, b in windows if a < end] if windows else [(0, end)]
         for kind in ("slowmo", "zoom"):
             for i, item in self._enabled(kind):
                 if windows and not _inside(windows, _num(item["start"]), _num(item["end"])):
-                    found.append(f"{KIND_LABEL[kind]} {i + 1} 件目が、残すカットの外にあります。")
+                    found.append(f"{KIND_LABEL[kind]} {i + 1} 件目が、{where}にあります。")
             # 同じ種類どうしの重なりは、作成側 (slowmo / zoom) で断られる。接するだけならよい
             spans = [(_num(it["start"]), _num(it["end"]), i) for i, it in self._enabled(kind)]
             for earlier, later in _overlaps(spans):
                 pair = f"{earlier[2] + 1} 件目と {later[2] + 1} 件目"
                 found.append(f"{KIND_LABEL[kind]} {pair}が重なっています。")
         for i, item in self._enabled("telops"):
-            at = _num(item["time"])
-            if windows and not _holds(windows, at):
-                found.append(f"テロップ {i + 1} 件目が、残すカットの外にあります。")
-            elif not windows and self.duration_s is not None and at >= _num(self.duration_s):
-                # カットがなくても、作成側は動画の終わりの時刻を範囲に含めない
-                found.append(f"テロップ {i + 1} 件目が、動画の終わりにあります。")
+            # テロップは、範囲の終わりの時刻を含めない (動画の終わりも同じ。作成の規則と同じ)
+            if windows and not _holds(windows, _num(item["time"])):
+                found.append(f"テロップ {i + 1} 件目が、{where}にあります。")
         slows = [(_num(it["start"]), _num(it["end"])) for _, it in self._enabled("slowmo")]
         for i, item in self._enabled("zoom"):
             s, e = _num(item["start"]), _num(item["end"])

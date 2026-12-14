@@ -482,6 +482,12 @@ _Z = {"x": 0.5, "y": 0.5, "scale": 1.5}
         # カットがないときの、動画の終わりの手前 / ちょうど終わりのテロップ (動画は 60 秒)
         {"telops": [{"time": 59.9, "text": "a"}]},
         {"telops": [{"time": 60, "text": "a"}]},
+        # 動画 (60 秒) の終わりを超えるスロー・ズーム、動画の終わりを超えるカット
+        {"slowmo": [{"start": 58, "end": 60}]},
+        {"slowmo": [{"start": 59, "end": 61}]},
+        {"zoom": [{"start": 59, "end": 61, "to": _Z}]},
+        {"cuts": [{"start": 50, "end": 70}], "slowmo": [{"start": 58, "end": 60}]},
+        {"cuts": [{"start": 50, "end": 70}], "slowmo": [{"start": 59, "end": 61}]},
     ],
 )
 def test_plan_screen_approves_exactly_what_can_be_built(projects_dir, extra):
